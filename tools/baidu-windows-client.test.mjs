@@ -54,7 +54,7 @@ test('Windows migration copies and commits data, and rollback preserves an occup
       // Exercise the real transition logic with a private journal. The
       // ProgramData path and administrator ACL bootstrap are production-only.
       const sandbox = migration.replace(/^    Initialize-TransitionStateStorage\r?$/m,
-        '    if ((Split-Path -Parent $StatePath) -ne $PSScriptRoot) { throw "Unexpected journal path" }');
+        '    $StatePath = Join-Path $PSScriptRoot "data-transition.json"');
       assert.notEqual(sandbox, migration);
       writeFileSync(script, sandbox);
       const previous = join(fixture, 'old'), target = join(fixture, 'new');
