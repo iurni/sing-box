@@ -5,6 +5,10 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Run the install smoke test on a fresh GitHub-hosted Windows runner.'
 }
 
+# Match Explorer's environment so nested Windows PowerShell processes load
+# their own system modules rather than the invoking PowerShell 7 modules.
+Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+
 $serviceName = 'sing-box-baidu-daemon'
 $layoutKey = 'HKLM:\SOFTWARE\iurni\sing-box-baidu'
 $installDirectory = Join-Path $env:ProgramFiles 'sing-box Baidu'
@@ -23,7 +27,18 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
 
 function Invoke-Installer([string]$Path, [string]$Arguments) {
     $process = Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru -Wait
-    if ($process.ExitCode -ne 0) { throw "Installer returned $($process.ExitCode) for $Arguments" }
+    if ($process.ExitCode -ne 0) {
+        foreach ($directory in @($installDirectory, $applicationData, $daemonData)) {
+            Write-Host "$directory exists: $(Test-Path -LiteralPath $directory)"
+        }
+        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if ($service) { Write-Host "Baidu daemon service: $($service.Status)" }
+        $events = Get-WinEvent -FilterHashtable @{
+            LogName = 'Application'; ProviderName = $serviceName; StartTime = (Get-Date).AddMinutes(-10)
+        } -MaxEvents 5 -ErrorAction SilentlyContinue
+        $events | ForEach-Object { Write-Host $_.Message }
+        throw "Installer returned $($process.ExitCode) for $Arguments"
+    }
 }
 
 function Assert-Installed {
@@ -45,6 +60,10 @@ function Assert-RetainedData {
 }
 
 $installer = (Get-Item -LiteralPath $InstallerPath).FullName
+$preflight = Join-Path $PSScriptRoot '../clients/desktop/build/installer-preflight.ps1'
+& "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+    -File $preflight -InstallationDirectory $installDirectory -ApplicationDataDirectory $applicationData -DaemonWorkingDirectory $daemonData
+if ($LASTEXITCODE -ne 0) { throw "Fresh runner failed installer path preflight (code $LASTEXITCODE)." }
 Invoke-Installer $installer '/S'
 Assert-Installed
 foreach ($directory in @($applicationData, $daemonData)) {

@@ -169,6 +169,7 @@ function Copy-VerifiedDirectoryTree`);
           StrCpy $1 2
         \${endif}
         StrCpy $3 "$0"
+        SetErrorLevel 2
         Abort "$(removeServiceFailed)"
       \${endif}
     \${endif}
