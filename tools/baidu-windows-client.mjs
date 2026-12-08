@@ -47,18 +47,151 @@ export function planWindowsPatches(root, version) {
     const after = before.split(original).join(replacement);
     files.set(file, { before: files.has(file) ? files.get(file).before : before, after });
   }
+  function replaceBlock(file, original, replacement) {
+    const source = files.get(file)?.after ?? readFileSync(join(root, file), 'utf8');
+    const newline = source.includes('\r\n') ? '\r\n' : '\n';
+    replace(file, original.replaceAll('\n', newline), replacement.replaceAll('\n', newline));
+  }
   const c = file => `${CLIENT}/${file}`;
   replace(c('electron-builder.yml'), 'productName: sing-box', `productName: ${PRODUCT}`);
   replace(c('electron-builder.yml'), 'appId: io.nekohasekai.sfw', 'appId: io.github.iurni.sfw.baidu');
   replace(c('electron-builder.yml'), 'name: sing-box profile', 'name: sing-box Baidu profile');
   replace(c('electron-builder.yml'), 'description: sing-box profile', 'description: sing-box Baidu profile');
+  // electron-builder also uses the package name to remove per-user app data.
+  replace(c('package.json'), '"name": "sing-box",', '"name": "sing-box-baidu",');
   replace(c('build/installer.nsh'), 'Software\\SagerNet\\sing-box', 'Software\\iurni\\sing-box-baidu');
   replace(c('build/installer.nsh'), 'Software\\Classes\\*\\shell\\Taildrop', 'Software\\Classes\\*\\shell\\TaildropBaidu');
   replace(c('build/installer.nsh'), '$APPDATA\\sing-box-daemon', '$APPDATA\\sing-box-baidu-daemon', 3);
   replace(c('build/installer.nsh'), '$APPDATA\\sing-box"', '$APPDATA\\sing-box-baidu"', 4);
   replace(c('build/installer.nsh'), '$APPDATA\\sing-box-installer\\', '$APPDATA\\sing-box-baidu-installer\\');
   replace(c('build/installer.nsh'), '-Name sing-box-daemon', '-Name sing-box-baidu-daemon', 3);
-  replace(c('build/installer-preflight.ps1'), '"sing-box-daemon"', '"sing-box-baidu-daemon"', 2);
+  const installer = c('build/installer.nsh');
+  const migration = c('build/installer-data.ps1');
+  replaceBlock(installer, '  Var dataMigrationPrepared', '  Var dataMigrationPrepared\n  Var restartServiceOnMigrationFailure');
+  replace(installer, 'if (Get-Service -Name sing-box-baidu-daemon -ErrorAction SilentlyContinue) { Stop-Service -Name sing-box-baidu-daemon -Force -ErrorAction Stop; (Get-Service -Name sing-box-baidu-daemon).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(10)) }',
+    'try { $$service = Get-Service -Name sing-box-baidu-daemon -ErrorAction SilentlyContinue; if (!$$service) { exit 0 }; $$wasRunning = $$service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running; if ($$service.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) { Stop-Service -InputObject $$service -ErrorAction Stop; $$service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(10)) }; if ($$wasRunning) { exit 10 } } catch { Write-Error $$_; exit 1 }');
+  replaceBlock(installer, `  \${if} $1 != 0
+    Abort "$(stopServiceFailed)"
+  \${endif}`, `  StrCpy $restartServiceOnMigrationFailure 0
+  \${if} $1 == 10
+    StrCpy $restartServiceOnMigrationFailure 1
+  \${elseif} $1 != 0
+    Abort "$(stopServiceFailed)"
+  \${endif}`);
+  replace(migration, '"sing-box-installer"', '"sing-box-baidu-installer"');
+  replace(migration, '"AppData\\Roaming\\sing-box"', '"AppData\\Roaming\\sing-box-baidu"');
+  // All earlier Baidu builds used the fork's profile directory, including
+  // installs without a layout record. Never import the official legacy profile.
+  replaceBlock(migration, `            LegacyDataPath = Join-Path $profilePath "AppData\\Roaming\\sing-box-for-desktop"\n`, '');
+  const migrationSource = files.get(migration).after;
+  const legacyResolver = migrationSource.match(/function Resolve-LegacyApplicationDataProfile\([^]*?(?=function Get-ApplicationDataCopy)/);
+  assert(legacyResolver, 'Windows client patch drift: legacy profile resolver');
+  replace(migration, legacyResolver[0], '');
+  replaceBlock(migration, `    if ($MigrateLegacyData) {
+        $profile = Resolve-LegacyApplicationDataProfile $profiles
+        if ($null -eq $profile) {
+            return $null
+        }
+        $source = $profile.LegacyDataPath
+    } elseif ([string]::IsNullOrWhiteSpace($PreviousDirectory)) {`,
+  '    if ($MigrateLegacyData -or [string]::IsNullOrWhiteSpace($PreviousDirectory)) {');
+  // A failed Prepare is immediately rolled back. Record a destination only
+  // after checking it's safe to clear, so rollback cannot erase existing data.
+  replaceBlock(migration, 'function Copy-VerifiedDirectoryTree', `function Assert-EmptyMigrationTarget([string]$Path) {
+    Assert-NormalDirectoryTree $Path
+    if (-not (Test-DirectoryEmpty $Path)) {
+        throw "The migration target is not empty: $Path"
+    }
+}
+
+function Copy-VerifiedDirectoryTree`);
+  replaceBlock(migration, `    if ($State.DaemonChanged) {
+        Remove-NormalDirectoryTree $State.DaemonDataDirectory`,
+  `    if ($State.DaemonCopyStarted) {
+        Remove-NormalDirectoryTree $State.DaemonDataDirectory`);
+  replaceBlock(migration, `        DaemonChanged = $daemonChanged
+        ApplicationCopies = @()`, `        DaemonChanged = $daemonChanged
+        DaemonCopyStarted = $false
+        ApplicationCopies = @()`);
+  replaceBlock(migration, `            $state.ApplicationCopies = @($copy)`,
+    `            Assert-EmptyMigrationTarget $copy.Target
+            $state.ApplicationCopies = @($copy)`);
+  replaceBlock(migration, `        Copy-VerifiedDirectoryTree $PreviousDaemonDataDirectory $DaemonDataDirectory`,
+    `        Assert-EmptyMigrationTarget $DaemonDataDirectory
+        $state.DaemonCopyStarted = $true
+        Write-TransitionState $state
+        Copy-VerifiedDirectoryTree $PreviousDaemonDataDirectory $DaemonDataDirectory`);
+  replaceBlock(migration, `    if ($State.DaemonChanged) {
+        Remove-NormalDirectoryTree $State.PreviousDaemonDataDirectory`,
+  `    if ($State.DaemonCopyStarted) {
+        Remove-NormalDirectoryTree $State.PreviousDaemonDataDirectory`);
+  replaceBlock(installer, `      StrCpy $2 $1
+      !insertmacro executeDataTransition "Rollback"
+      StrCpy $1 $2`, `      StrCpy $2 $1
+      DetailPrint "$0"
+      !insertmacro executeDataTransition "Rollback"
+      \${if} $1 != 0
+        DetailPrint "$0"
+      \${endif}
+      \${if} $restartServiceOnMigrationFailure == 1
+        nsExec::ExecToLog '"$SYSDIR\\sc.exe" start sing-box-baidu-daemon'
+        Pop $1
+      \${endif}
+      StrCpy $1 $2`);
+  // A no-op upgrade has no transition to commit. Initializing the journal
+  // every time needlessly creates a protected ProgramData directory.
+  replaceBlock(installer, `  \${if} $dataMigrationPrepared == 1
+    DetailPrint "$(completingDataMigration)"
+  \${endif}
+  !insertmacro executeDataTransition "Commit"
+  \${if} $1 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(dataMigrationCleanupFailed)"
+  \${endif}`, `  \${if} $dataMigrationPrepared == 1
+    DetailPrint "$(completingDataMigration)"
+    !insertmacro executeDataTransition "Commit"
+    \${if} $1 != 0
+      DetailPrint "$0"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(dataMigrationCleanupFailed)"
+    \${endif}
+  \${endif}`);
+  const preflight = c('build/installer-preflight.ps1');
+  replaceBlock(installer, `        Abort "$(removeServiceFailed)"
+      \${endif}
+    \${endif}
+    !insertmacro unregisterTaildropVerb`, `        Abort "$(removeServiceFailed)"
+      \${endif}
+    \${else}
+      # A missing daemon cannot release its service. Report the incomplete install.
+      nsExec::ExecToLog '"$SYSDIR\\sc.exe" query sing-box-baidu-daemon'
+      Pop $1
+      \${if} $1 != 1060
+        \${if} $1 == 0
+          StrCpy $1 2
+        \${endif}
+        StrCpy $3 "$0"
+        Abort "$(removeServiceFailed)"
+      \${endif}
+    \${endif}
+    !insertmacro unregisterTaildropVerb`);
+  replace(preflight, '"sing-box-daemon"', '"sing-box-baidu-daemon"', 2);
+  replaceBlock(preflight, `    if ($DeleteDataDirectories) {
+        Remove-WorkingDirectoryTree $workingDirectory
+        if (Test-Path -LiteralPath $workingDirectory) {
+            Exit-Installer 31
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ApplicationDataDirectory)) {`, `    if ($DeleteDataDirectories) {
+        $hasApplicationData = -not [string]::IsNullOrWhiteSpace($ApplicationDataDirectory) -and
+            (Test-Path -LiteralPath $ApplicationDataDirectory)
+        if ($hasApplicationData) {`);
+  replaceBlock(preflight, `            if ($directoryID -ne $InstallationID) {`,
+    '            if ([string]::IsNullOrWhiteSpace($InstallationID) -or $directoryID -ne $InstallationID) {');
+  replaceBlock(preflight, `            Remove-WorkingDirectoryTree $ApplicationDataDirectory`, `        }
+        Remove-WorkingDirectoryTree $workingDirectory
+        if (Test-Path -LiteralPath $workingDirectory) {
+            Exit-Installer 31
+        }
+        if ($hasApplicationData) {
+            Remove-WorkingDirectoryTree $ApplicationDataDirectory`);
   replace(c('src/main/installationLayout.ts'), 'SOFTWARE\\SagerNet\\sing-box', 'SOFTWARE\\iurni\\sing-box-baidu');
   replace(c('src/main/installationLayout.ts'), '"sing-box-daemon"', '"sing-box-baidu-daemon"');
   replace(c('src/main/applicationPaths.ts'), 'join(app.getPath("appData"), "sing-box")', 'join(app.getPath("appData"), "sing-box-baidu")');

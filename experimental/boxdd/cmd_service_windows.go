@@ -262,7 +262,7 @@ func serviceUninstall() error {
 	defer service.Close()
 	err = stopServiceAndWait(service)
 	if err != nil {
-		log.Warn("stop service: ", err)
+		return E.Cause(err, "stop service")
 	}
 	err = service.Delete()
 	if err != nil {

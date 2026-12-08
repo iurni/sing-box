@@ -260,6 +260,10 @@ jobs:
         env:
           BAIDU_WINDOWS_CERT_SHA256: ${{ vars.BAIDU_WINDOWS_CERT_SHA256 }}
         run: node tools/baidu-windows-client.mjs verify
+      - name: Test signed Windows installation, update, and uninstall
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+        run: ./tools/baidu-windows-install-smoke.ps1 -InstallerPath "dist/baidu-windows-packages/SFW-$env:APP_VERSION-x64.exe"
       - name: Upload only the checked installer and provenance
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

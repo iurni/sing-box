@@ -30,12 +30,69 @@ test('pinned SFW preparation isolates service, storage, IPC, updates, and produc
   assert(after('clients/desktop/src/main/installationLayout.ts').includes('SOFTWARE\\iurni\\sing-box-baidu'));
   assert(after('clients/desktop/build/installer.nsh').includes('Software\\iurni\\sing-box-baidu'));
   assert(!after('clients/desktop/build/installer.nsh').includes('$APPDATA\\sing-box"'));
+  assert.equal(JSON.parse(after('clients/desktop/package.json')).name, 'sing-box-baidu');
+  const stateDirectory = after('clients/desktop/build/installer.nsh')
+    .match(/StrCpy \$dataTransitionStatePath "\$APPDATA\\([^\\]+)\\data-transition\.json"/)[1];
+  const migration = after('clients/desktop/build/installer-data.ps1');
+  assert(migration.includes(`(Join-Path $commonApplicationData "${stateDirectory}")`));
+  assert(migration.includes('"AppData\\Roaming\\sing-box-baidu"'));
+  assert(!migration.includes('AppData\\Roaming\\sing-box-for-desktop'));
   assert.equal(JSON.parse(after('clients/desktop/version.json')).version, '1.14.3-baidu.123');
   assert(!patches.has('experimental/boxdd/authenticode_windows.go'));
   assert(!patches.has('clients/desktop/scripts/afterPack.cjs'));
   // Planning reads source files without writing, including on patch failure.
   for (const [file, patch] of patches) assert.equal(readFileSync(join(root, file), 'utf8'), patch.before);
 });
+
+test('Windows migration copies and commits data, and rollback preserves an occupied destination',
+  { skip: process.platform !== 'win32' }, () => {
+    const fixture = mkdtempSync(join(tmpdir(), 'baidu-windows-migration-'));
+    try {
+      const migration = planWindowsPatches(root, '1.14.8-baidu.123')
+        .get('clients/desktop/build/installer-data.ps1').after;
+      const script = join(fixture, 'migration.ps1');
+      // Exercise the real transition logic with a private journal. The
+      // ProgramData path and administrator ACL bootstrap are production-only.
+      const sandbox = migration.replace(/^    Initialize-TransitionStateStorage\r?$/m,
+        '    if ((Split-Path -Parent $StatePath) -ne $PSScriptRoot) { throw "Unexpected journal path" }');
+      assert.notEqual(sandbox, migration);
+      writeFileSync(script, sandbox);
+      const previous = join(fixture, 'old'), target = join(fixture, 'new');
+      const state = join(fixture, 'data-transition.json');
+      mkdirSync(previous);
+      mkdirSync(target);
+      writeFileSync(join(previous, 'profile'), 'old profile');
+      writeFileSync(join(target, 'profile'), 'already present');
+      const env = { ...process.env };
+      // Windows PowerShell must load its own Windows-only modules, including
+      // Security, even when the outer runner is hosted in PowerShell 7.
+      delete env.PSModulePath;
+
+      function transition(operation) {
+        return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+          '-File', script, '-Operation', operation, '-StatePath', state,
+          '-PreviousDaemonDataDirectory', previous, '-DaemonDataDirectory', target],
+        { encoding: 'utf8', env, stdio: 'pipe' });
+      }
+      assert.throws(() => transition('Prepare'), /migration target is not empty/);
+      transition('Rollback');
+      assert.equal(readFileSync(join(target, 'profile'), 'utf8'), 'already present');
+      assert.equal(readFileSync(join(previous, 'profile'), 'utf8'), 'old profile');
+
+      rmSync(join(target, 'profile'));
+      transition('Prepare');
+      assert.equal(readFileSync(join(target, 'profile'), 'utf8'), 'old profile');
+      assert(existsSync(join(previous, 'profile')));
+      transition('Rollback');
+      assert(!existsSync(target));
+      assert(existsSync(join(previous, 'profile')));
+
+      transition('Prepare');
+      transition('Commit');
+      assert.equal(readFileSync(join(target, 'profile'), 'utf8'), 'old profile');
+      assert(!existsSync(previous));
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  });
 
 test('changed upstream patch anchor fails before any source write', () => {
   const fixture = mkdtempSync(join(tmpdir(), 'baidu-windows-client-'));
