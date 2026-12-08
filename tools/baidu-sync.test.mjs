@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { compareTags, latestStableTag, parseReleasePages, fetchReleaseMetadata, RELEASE_QUERY, RELEASE_JQ, prepare, publish, recordBaseline, VERSION_FILE, BASELINE_FILE } from './baidu-sync.mjs';
+import { compareTags, latestStableTag, parseReleasePages, fetchReleaseMetadata, RELEASE_QUERY, RELEASE_JQ, prepare, publish, checkBaseline, recordBaseline, VERSION_FILE, BASELINE_FILE } from './baidu-sync.mjs';
 
 function git(cwd, ...args) {
   const result = spawnSync('git', ['-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
@@ -241,6 +241,17 @@ test('unreviewed testing tree drift is rejected even when already current', t =>
   git(f.custom, 'add', '.'); git(f.custom, 'commit', '-m', 'Accidentally merge testing');
   assert.throws(() => prepare({ cwd: f.custom, upstream: f.upstream, tag: 'v1.0.0' }), /baseline mismatch/);
   assert.equal(remoteHead(f), f.base);
+});
+
+test('ordinary builds detect committed fork changes until a reviewed baseline is recorded', t => {
+  const f = fixture(t);
+  assert.equal(checkBaseline({ cwd: f.custom, upstream: f.upstream }).tag, 'v1.0.0');
+  write(f.custom, 'baidu.txt', 'intentional custom change\n');
+  git(f.custom, 'add', '.'); git(f.custom, 'commit', '-m', 'Custom edit');
+  assert.throws(() => checkBaseline({ cwd: f.custom, upstream: f.upstream }), /baseline mismatch/);
+  recordBaseline({ cwd: f.custom, upstream: f.upstream });
+  git(f.custom, 'add', BASELINE_FILE); git(f.custom, 'commit', '-m', 'Review custom baseline');
+  assert.equal(checkBaseline({ cwd: f.custom, upstream: f.upstream }).tag, 'v1.0.0');
 });
 
 test('reverted testing merge cannot silently suppress a later stable change', t => {

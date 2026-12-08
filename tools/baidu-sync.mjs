@@ -133,7 +133,18 @@ function assertBaseline(cwd, tag, commit) {
   const baseline = JSON.parse(readFileSync(join(cwd, BASELINE_FILE), 'utf8'));
   if (baseline.schema !== 1 || baseline.tag !== tag || baseline.upstreamCommit !== commit ||
       baseline.fingerprint !== baselineDigest(cwd, commit))
-    throw new Error('Stable baseline mismatch: fork changes or upstream tree changed; review the full diff and record a new baseline.');
+    throw new Error('Stable baseline mismatch: fork changes or upstream tree changed; review the full diff, then run node tools/baidu-sync.mjs --record-baseline and commit the result.');
+}
+
+// Check ordinary builds too: an intentional fork edit must update its reviewed
+// baseline before it can leave a future scheduled sync broken.
+export function checkBaseline({ cwd = process.cwd(), upstream = OFFICIAL_URL } = {}) {
+  cwd = resolve(cwd);
+  assertClean(cwd);
+  const tag = readFileSync(join(cwd, VERSION_FILE), 'utf8').trim();
+  const commit = fetchRelease(cwd, upstream, tag);
+  assertBaseline(cwd, tag, commit);
+  return { tag, commit };
 }
 
 // Give merge-tree an artificial first parent based on the recorded tag, so its
@@ -248,7 +259,11 @@ export function publish({ cwd = process.cwd(), origin = 'origin' } = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const args = process.argv.slice(2);
-    if (args.includes('--record-baseline')) {
+    if (args.includes('--check-baseline')) {
+      if (args.length !== 1) throw new Error('Baseline checking accepts no extra arguments.');
+      checkBaseline();
+      console.log('Stable baseline matches the committed tree.');
+    } else if (args.includes('--record-baseline')) {
       if (args.length !== 1) throw new Error('Baseline recording accepts no extra arguments.');
       assertClean(process.cwd());
       recordBaseline();
