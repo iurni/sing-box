@@ -20,8 +20,8 @@ function track(socket) {
   socket.on('error', () => {});
   return socket;
 }
-async function listen(handler) {
-  const server = net.createServer(socket => handler(track(socket)));
+async function listen(handler, options = {}) {
+  const server = net.createServer(options, socket => handler(track(socket)));
   servers.push(server);
   await new Promise((accept, reject) => server.listen(0, '127.0.0.1', accept).once('error', reject));
   return server.address().port;
@@ -79,14 +79,20 @@ try {
       requests.push(buffered);
       if (buffered.startsWith(`CONNECT 127.0.0.1:${echoPort} `)) {
         socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+      } else if (buffered.startsWith('CONNECT half-close.invalid:443 ')) {
+        socket.write('HTTP/1.1 200 Connection established\r\n\r\nready-for-request\n');
+        let requestBody = '';
+        socket.on('data', chunk => { requestBody += chunk.toString(); });
+        socket.once('end', () => socket.end(`after-eof:${requestBody}`));
       } else {
         // Header and tunnel greeting intentionally share one write.
         socket.write('HTTP/1.1 200 Connection established\r\n\r\ngateway-ready\n');
         socket.on('data', chunk => socket.write(`gateway:${chunk}`));
+        socket.once('end', () => socket.end());
       }
     }
     socket.on('data', onHeader);
-  });
+  }, { allowHalfOpen: true });
   const mixedPort = await unusedPort();
   const config = join(temporary, 'loopback.json');
   await writeFile(config, JSON.stringify({
@@ -121,7 +127,15 @@ try {
   assert.equal(requests.length, 2, '403 triggered one gateway attempt before fallback');
   await request(mixedPort, `127.0.0.1:${echoPort}`, 'fallback-ready\n', 'two\n', 'fallback:two\n');
   assert.equal(requests.length, 2, 'Remembered destination skipped gateway and used fallback');
-  console.log('Compiled core loopback E2E passed: exact request, buffered tunnel data, bidirectional transfer, 403 fallback and cache.');
+
+  const halfClosed = track(net.connect({ host: '127.0.0.1', port: mixedPort }));
+  const greeting = readUntil(halfClosed, Buffer.from('ready-for-request\n'));
+  halfClosed.write('CONNECT half-close.invalid:443 HTTP/1.1\r\nHost: half-close.invalid:443\r\n\r\n');
+  assert.match((await greeting).toString(), /^HTTP\/1\.1 200 /);
+  const reply = readUntil(halfClosed, Buffer.from('after-eof:request\n'));
+  halfClosed.end('request\n');
+  assert.equal((await reply).toString(), 'after-eof:request\n');
+  console.log('Compiled core loopback E2E passed: CONNECT framing, buffered data, TCP half-close, 403 fallback and cache.');
 } finally {
   if (child && child.exitCode === null && !childError) {
     const exited = new Promise(accept => child.once('exit', accept));

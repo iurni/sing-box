@@ -218,6 +218,12 @@ func (h *Outbound) dialGateway(ctx context.Context) (net.Conn, error) {
 		}
 		lastErr = err
 		h.access.Lock()
+		// A caller cancellation or deadline says nothing about gateway health.
+		// The dial's own timeout still counts as a failure when the parent is live.
+		if parentErr := ctx.Err(); parentErr != nil {
+			h.access.Unlock()
+			return nil, parentErr
+		}
 		h.gateways[index].failedAt = h.now()
 		h.access.Unlock()
 		if ctx.Err() != nil {

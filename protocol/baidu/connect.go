@@ -91,3 +91,13 @@ type bufferedConn struct {
 func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }
+
+// Only reads need to pass through the CONNECT buffer. Let the router find
+// the underlying writer's CloseWrite without bypassing buffered reads.
+func (c *bufferedConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *bufferedConn) UpstreamWriter() any {
+	return c.Conn
+}
