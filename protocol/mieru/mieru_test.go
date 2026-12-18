@@ -1,8 +1,12 @@
 package mieru
 
 import (
-	"github.com/sagernet/sing-box/option"
 	"testing"
+
+	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
+	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	"github.com/sagernet/sing-box/option"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestValidateMieruOutbound(t *testing.T) {
@@ -52,5 +56,46 @@ func TestValidateMieruInbound(t *testing.T) {
 	options.Users[0].Password = ""
 	if _, _, err := buildMieruServerConfig(nil, options); err == nil {
 		t.Fatal("missing password accepted")
+	}
+}
+
+func TestValidateMieruV341TCPFragmentTrafficPattern(t *testing.T) {
+	pattern := mierutp.Encode(&mierupb.TrafficPattern{
+		TcpFragment: &mierupb.TCPFragment{
+			Enable:       proto.Bool(true),
+			MaxSleepMs:   proto.Int32(10),
+			Target:       mierupb.TCPFragmentTarget_TCP_FRAGMENT_TARGET_FIRST_WRITE.Enum(),
+			MinLen:       proto.Int32(16),
+			MaxLen:       proto.Int32(64),
+			MaxFragments: proto.Int32(4),
+		},
+	})
+	if pattern == "" {
+		t.Fatal("encoded traffic pattern is empty")
+	}
+
+	outboundOptions := option.MieruOutboundOptions{
+		ServerOptions:  option.ServerOptions{Server: "127.0.0.1", ServerPort: 12345},
+		Transport:      "TCP",
+		UserName:       "test",
+		Password:       "test-password",
+		TrafficPattern: pattern,
+	}
+	if err := validateMieruOptions(outboundOptions); err != nil {
+		t.Fatalf("outbound rejected v3.41.0 TCP fragment traffic pattern: %v", err)
+	}
+
+	inboundOptions := option.MieruInboundOptions{
+		ListenPort:     12345,
+		Transport:      "TCP",
+		Users:          []option.MieruUser{{Name: "test", Password: "test-password"}},
+		TrafficPattern: pattern,
+	}
+	serverConfig, _, err := buildMieruServerConfig(nil, inboundOptions)
+	if err != nil {
+		t.Fatalf("inbound rejected v3.41.0 TCP fragment traffic pattern: %v", err)
+	}
+	if serverConfig.Config.GetTrafficPattern().GetTcpFragment().GetTarget() != mierupb.TCPFragmentTarget_TCP_FRAGMENT_TARGET_FIRST_WRITE {
+		t.Fatalf("unexpected TCPFragment target: %v", serverConfig.Config.GetTrafficPattern().GetTcpFragment().GetTarget())
 	}
 }

@@ -45,7 +45,7 @@ mieru 服务自行创建监听器，仅支持 `listen` 和 `listen_port`，不�
 
 #### user_hint_is_mandatory
 
-客户端若不发送用户提示，代理服务器将拒绝连接。
+自 mieru v3.41.0 起已弃用且不再生效。从 mieru v3.41.0 开始，服务端强制要求客户端提供用户提示，因此 `mieru <= v3.30.1` 或 `mihomo <= 1.19.23` 的客户端将无法连接。
 
 
 Implementation based on [enfein/mbox](https://github.com/enfein/mbox/tree/1c5b39718ebcd05e6adb31f95246fbf056be9bd7) and [enfein/mieru](https://github.com/enfein/mieru); see their licenses and this repository’s LICENSE.
