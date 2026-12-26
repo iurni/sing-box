@@ -1,11 +1,18 @@
 package mieru
 
 import (
+	"bytes"
+	"net"
+	"net/netip"
 	"testing"
+	"time"
 
 	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
 	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -97,5 +104,103 @@ func TestValidateMieruV341TCPFragmentTrafficPattern(t *testing.T) {
 	}
 	if serverConfig.Config.GetTrafficPattern().GetTcpFragment().GetTarget() != mierupb.TCPFragmentTarget_TCP_FRAGMENT_TARGET_FIRST_WRITE {
 		t.Fatalf("unexpected TCPFragment target: %v", serverConfig.Config.GetTrafficPattern().GetTcpFragment().GetTarget())
+	}
+}
+
+type memoryPacketConn struct {
+	lastPacket []byte
+}
+
+func (c *memoryPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n := copy(p, c.lastPacket)
+	return n, nil, nil
+}
+
+func (c *memoryPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.lastPacket = append(c.lastPacket[:0], p...)
+	return len(p), nil
+}
+
+func (c *memoryPacketConn) Close() error                     { return nil }
+func (c *memoryPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *memoryPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *memoryPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *memoryPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestMieruPacketConnRoundTripAndHeadroom(t *testing.T) {
+	mem := &memoryPacketConn{}
+	pc := &mieruPacketConn{PacketConn: mem}
+
+	if got := N.CalculateFrontHeadroom(pc); got != 3+M.MaxSocksaddrLength {
+		t.Fatalf("FrontHeadroom = %d, want %d", got, 3+M.MaxSocksaddrLength)
+	}
+	if got := N.CalculateReaderOverhead(pc); got != 3+M.MaxSocksaddrLength {
+		t.Fatalf("ReaderOverhead = %d, want %d", got, 3+M.MaxSocksaddrLength)
+	}
+
+	destinations := []M.Socksaddr{
+		M.SocksaddrFrom(netip.MustParseAddr("198.51.100.10"), 53),
+		M.SocksaddrFrom(netip.MustParseAddr("2001:db8::42"), 443),
+		M.SocksaddrFrom(netip.MustParseAddr("::ffff:198.51.100.20"), 8080),
+		M.ParseSocksaddrHostPort("udp.example.test", 5353),
+	}
+	payload := []byte("mieru-udp-payload-0123456789")
+
+	for _, withHeadroom := range []bool{true, false} {
+		for _, destination := range destinations {
+			var buffer *buf.Buffer
+			if withHeadroom {
+				buffer = buf.NewSize(pc.FrontHeadroom() + len(payload))
+				buffer.Resize(pc.FrontHeadroom(), 0)
+			} else {
+				buffer = buf.NewSize(len(payload))
+			}
+			if _, err := buffer.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := pc.WritePacket(buffer, destination); err != nil {
+				t.Fatalf("WritePacket(%v, headroom=%v): %v", destination, withHeadroom, err)
+			}
+
+			readBuf := buf.NewPacket()
+			gotDest, err := pc.ReadPacket(readBuf)
+			if err != nil {
+				readBuf.Release()
+				t.Fatalf("ReadPacket(%v, headroom=%v): %v", destination, withHeadroom, err)
+			}
+			gotPayload := append([]byte(nil), readBuf.Bytes()...)
+			readBuf.Release()
+
+			if gotDest != destination.Unwrap() {
+				t.Fatalf("destination = %v, want %v", gotDest, destination.Unwrap())
+			}
+			if !bytes.Equal(gotPayload, payload) {
+				t.Fatalf("payload = %q, want %q", gotPayload, payload)
+			}
+		}
+	}
+
+	invalidBuf := buf.NewSize(4)
+	if err := pc.WritePacket(invalidBuf, M.Socksaddr{}); err == nil {
+		t.Fatal("expected error for invalid destination")
+	}
+}
+
+func BenchmarkMieruPacketConnWritePacket(b *testing.B) {
+	mem := &memoryPacketConn{lastPacket: make([]byte, 0, 2048)}
+	pc := &mieruPacketConn{PacketConn: mem}
+	destination := M.SocksaddrFrom(netip.MustParseAddr("198.51.100.10"), 443)
+	payload := make([]byte, 1200)
+	headroom := pc.FrontHeadroom()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		buffer := buf.NewSize(headroom + len(payload))
+		buffer.Resize(headroom, 0)
+		_, _ = buffer.Write(payload)
+		if err := pc.WritePacket(buffer, destination); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

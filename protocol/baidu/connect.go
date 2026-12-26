@@ -6,11 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
+	singbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -72,32 +73,20 @@ func connect(ctx context.Context, conn net.Conn, destination M.Socksaddr, host, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, &StatusError{StatusCode: response.StatusCode}
 	}
-	limited.N = math.MaxInt64
 	if !stopCancel() || ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if err = conn.SetDeadline(time.Time{}); err != nil {
 		return nil, err
 	}
+	if buffered := reader.Buffered(); buffered > 0 {
+		buffer := buf.NewSize(buffered)
+		if _, err = buffer.ReadFullFrom(reader, buffered); err != nil {
+			buffer.Release()
+			return nil, err
+		}
+		conn = singbufio.NewCachedConn(conn, buffer)
+	}
 	success = true
-	return &bufferedConn{Conn: conn, reader: reader}, nil
-}
-
-type bufferedConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
-}
-
-// Only reads need to pass through the CONNECT buffer. Let the router find
-// the underlying writer's CloseWrite without bypassing buffered reads.
-func (c *bufferedConn) WriterReplaceable() bool {
-	return true
-}
-
-func (c *bufferedConn) UpstreamWriter() any {
-	return c.Conn
+	return conn, nil
 }

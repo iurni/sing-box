@@ -188,7 +188,19 @@ type mieruPacketConn struct {
 	destination M.Socksaddr
 }
 
-var _ N.PacketConn = (*mieruPacketConn)(nil)
+var (
+	_ N.PacketConn     = (*mieruPacketConn)(nil)
+	_ N.FrontHeadroom  = (*mieruPacketConn)(nil)
+	_ N.ReaderOverhead = (*mieruPacketConn)(nil)
+)
+
+func (c *mieruPacketConn) FrontHeadroom() int {
+	return 3 + M.MaxSocksaddrLength
+}
+
+func (c *mieruPacketConn) ReaderOverhead() int {
+	return 3 + M.MaxSocksaddrLength
+}
 
 // ReadPacket parses the SOCKS5 UDP header and returns the destination address.
 func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
@@ -204,50 +216,31 @@ func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksadd
 	// Skip RSV (2 bytes) and FRAG (1 byte).
 	buffer.Advance(3)
 
-	var addr mierumodel.AddrSpec
-	if err := addr.ReadFromSocks5(buffer); err != nil {
+	destination, err = M.SocksaddrSerializer.ReadAddrPort(buffer)
+	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	if addr.FQDN != "" {
-		destination = M.Socksaddr{
-			Fqdn: addr.FQDN,
-			Port: uint16(addr.Port),
-		}
-	} else if addr.IP != nil {
-		netAddr, _ := netip.AddrFromSlice(addr.IP)
-		destination = M.Socksaddr{
-			Addr: netAddr.Unmap(),
-			Port: uint16(addr.Port),
-		}
-	}
-	return destination, nil
+	return destination.Unwrap(), nil
 }
 
 // WritePacket writes the SOCKS5 UDP header and the payload.
 func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	destination = destination.Unwrap()
+	if !destination.IsValid() {
+		buffer.Release()
+		return E.New("invalid destination")
+	}
+	headerLen := 3 + M.SocksaddrSerializer.AddrPortLen(destination)
+	buffer = N.ReadWaitOptions{FrontHeadroom: headerLen}.Copy(buffer)
 	defer buffer.Release()
-	header := buf.NewSize(3 + M.MaxSocksaddrLength)
-	defer header.Release()
 
+	header := buf.With(buffer.ExtendHeader(headerLen))
 	// RSV (2 bytes) + FRAG (1 byte)
 	common.Must(header.WriteZeroN(3))
-
-	var addr mierumodel.AddrSpec
-	if destination.IsFqdn() {
-		addr.FQDN = destination.Fqdn
-	} else {
-		addr.IP = destination.Addr.AsSlice()
-	}
-	addr.Port = int(destination.Port)
-	if err := addr.WriteToSocks5(header); err != nil {
+	if err := M.SocksaddrSerializer.WriteAddrPort(header, destination); err != nil {
 		return err
 	}
-
-	packet := buf.NewSize(header.Len() + buffer.Len())
-	defer packet.Release()
-	common.Must1(packet.Write(header.Bytes()))
-	common.Must1(packet.Write(buffer.Bytes()))
-	_, err := c.PacketConn.WriteTo(packet.Bytes(), nil)
+	_, err := c.PacketConn.WriteTo(buffer.Bytes(), nil)
 	return err
 }
 

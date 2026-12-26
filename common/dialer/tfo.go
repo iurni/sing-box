@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/common/listener"
-	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing-box/common/winsock"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -161,7 +161,11 @@ func (c *slowOpenConn) SetWriteDeadline(t time.Time) error {
 }
 
 func (c *slowOpenConn) Upstream() any {
-	return common.PtrOrNil(c.conn.Load())
+	tcpConn := c.conn.Load()
+	if tcpConn == nil {
+		return nil
+	}
+	return winsock.WrapConn(tcpConn)
 }
 
 func (c *slowOpenConn) ReaderReplaceable() bool {
@@ -188,5 +192,5 @@ func (c *slowOpenConn) WriteTo(w io.Writer) (n int64, err error) {
 			return 0, c.err
 		}
 	}
-	return bufio.Copy(w, c.conn.Load())
+	return bufio.Copy(w, winsock.WrapConn(c.conn.Load()))
 }

@@ -19,6 +19,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	singbufio "github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -602,4 +603,73 @@ func TestConcurrentFallbackMemoryIsBounded(t *testing.T) {
 	if len(client.fallbackHosts) > maxRememberedHosts {
 		t.Fatal("unbounded rejected-host memory")
 	}
+}
+
+func TestCONNECTZeroCopyUnwrapping(t *testing.T) {
+	t.Run("plain-response-returns-raw-conn", func(t *testing.T) {
+		gateway := mockGateway(t, func(conn net.Conn, request string) {
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+			buf := make([]byte, 32)
+			n, _ := conn.Read(buf)
+			if n > 0 {
+				_, _ = conn.Write(buf[:n])
+			}
+		})
+		client := newTestOutbound(t, gateway, nil)
+		conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.test:443"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		if !N.SyscallAvailableForRead(conn) {
+			t.Fatalf("expected SyscallAvailableForRead == true for %T", conn)
+		}
+		if !N.SyscallAvailableForWrite(conn) {
+			t.Fatalf("expected SyscallAvailableForWrite == true for %T", conn)
+		}
+		if _, isTCP := N.UnwrapReader(conn).(*net.TCPConn); !isTCP {
+			t.Fatalf("UnwrapReader(%T) = %T, want *net.TCPConn", conn, N.UnwrapReader(conn))
+		}
+		if _, isWriteCloser := N.UnwrapWriter(conn).(N.WriteCloser); !isWriteCloser {
+			t.Fatalf("UnwrapWriter(%T) does not implement N.WriteCloser", conn)
+		}
+		if _, err := io.WriteString(conn, "ping"); err != nil {
+			t.Fatal(err)
+		}
+		if err := N.UnwrapWriter(conn).(N.WriteCloser).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := io.ReadAll(conn)
+		if err != nil || string(reply) != "ping" {
+			t.Fatalf("reply = (%q, %v), want (\"ping\", nil)", reply, err)
+		}
+	})
+
+	t.Run("pipelined-response-unwraps-after-cache-drain", func(t *testing.T) {
+		gateway := mockGateway(t, func(conn net.Conn, request string) {
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\nfirst-")
+			io.WriteString(conn, "second")
+		})
+		client := newTestOutbound(t, gateway, nil)
+		conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.test:443"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		var dst strings.Builder
+		if _, err := singbufio.CopyWithIncreateBuffer(&dst, conn, singbufio.DefaultIncreaseBufferAfter, singbufio.DefaultBatchSize); err != nil {
+			t.Fatal(err)
+		}
+		if dst.String() != "first-second" {
+			t.Fatalf("copied = %q, want \"first-second\"", dst.String())
+		}
+		if !N.SyscallAvailableForRead(conn) {
+			t.Fatalf("expected SyscallAvailableForRead == true after cache drain for %T", conn)
+		}
+		if _, isTCP := N.UnwrapReader(conn).(*net.TCPConn); !isTCP {
+			t.Fatalf("UnwrapReader(%T) after cache drain = %T, want *net.TCPConn", conn, N.UnwrapReader(conn))
+		}
+	})
 }
