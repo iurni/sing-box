@@ -461,16 +461,18 @@ func (c *outboundPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		return 0, nil, err
 	}
 	defer pkt.buffer.Release()
+	var from net.Addr
+	if pkt.source.IsDomain() {
+		from = pkt.source
+	} else {
+		from = pkt.source.UDPAddr()
+	}
 	payload := pkt.buffer.Bytes()
 	if len(payload) > len(p) {
 		copy(p, payload)
-		return len(p), pkt.source.UDPAddr(), io.ErrShortBuffer
+		return len(p), from, io.ErrShortBuffer
 	}
-	n := copy(p, payload)
-	if pkt.source.IsDomain() {
-		return n, pkt.source, nil
-	}
-	return n, pkt.source.UDPAddr(), nil
+	return copy(p, payload), from, nil
 }
 
 func (c *outboundPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {

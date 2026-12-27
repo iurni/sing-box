@@ -322,6 +322,15 @@ func TestTsubasaOptionValidation(t *testing.T) {
 			},
 			want: "listen_port_end",
 		},
+		{
+			name: "bind_interface rejected with port range",
+			opts: option.TsubasaInboundOptions{
+				ListenOptions: option.ListenOptions{ListenPort: 15300, BindInterface: "eth0"},
+				ListenPortEnd: 15301,
+				Password:      "secret",
+			},
+			want: "single-port udp",
+		},
 	}
 	for _, tc := range inCases {
 		t.Run("inbound/"+tc.name, func(t *testing.T) {
@@ -580,6 +589,8 @@ func TestTsubasaBoxJSONIntegration(t *testing.T) {
 				"tag": "tsubasa-out",
 				"server": "tsubasa-local.invalid",
 				"server_port": ` + itoa(serverPort) + `,
+				"servers": ["missing-backup.invalid:` + itoa(serverPort) + `"],
+				"also": ["missing-also.invalid"],
 				"password": "box-shared-password",
 				"obfs": true,
 				"obfs_prefix": "none",

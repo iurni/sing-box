@@ -549,34 +549,68 @@ func (o *Outbound) finishStartError(st *clientStart, err error) {
 	close(st.done)
 }
 
+const maxResolvedIPsPerEndpoint = 4
+
 func (o *Outbound) resolveEndpoints(ctx context.Context, endpoints []M.Socksaddr) ([]*net.UDPAddr, error) {
 	resolved := make([]*net.UDPAddr, 0, len(endpoints))
+	seen := make(map[netip.AddrPort]struct{}, len(endpoints))
+	var firstErr error
+	addAddr := func(ip netip.Addr, port uint16) {
+		ip = ip.Unmap()
+		ap := netip.AddrPortFrom(ip, port)
+		if _, dup := seen[ap]; dup {
+			return
+		}
+		seen[ap] = struct{}{}
+		resolved = append(resolved, &net.UDPAddr{
+			IP:   net.IP(ip.AsSlice()),
+			Port: int(port),
+			Zone: ip.Zone(),
+		})
+	}
 	for _, ep := range endpoints {
 		if ep.IsIP() {
-			ip := ep.Addr.Unmap()
-			resolved = append(resolved, &net.UDPAddr{
-				IP:   net.IP(ip.AsSlice()),
-				Port: int(ep.Port),
-				Zone: ip.Zone(),
-			})
+			addAddr(ep.Addr, ep.Port)
 			continue
 		}
 		if o.dnsRouter == nil {
-			return nil, E.New("missing DNS router for tsubasa server ", ep.Fqdn)
+			err := E.New("missing DNS router for tsubasa server ", ep.Fqdn)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		ips, err := o.dnsRouter.Lookup(ctx, ep.Fqdn, o.dnsOptions)
 		if err != nil {
-			return nil, E.Cause(err, "resolve tsubasa server ", ep.Fqdn)
+			err = E.Cause(err, "resolve tsubasa server ", ep.Fqdn)
+			if firstErr == nil {
+				firstErr = err
+			}
+			if o.logger != nil {
+				o.logger.Warn(err)
+			}
+			continue
 		}
 		if len(ips) == 0 {
-			return nil, E.New("no address resolved for tsubasa server ", ep.Fqdn)
+			err = E.New("no address resolved for tsubasa server ", ep.Fqdn)
+			if firstErr == nil {
+				firstErr = err
+			}
+			if o.logger != nil {
+				o.logger.Warn(err)
+			}
+			continue
 		}
-		ip := ips[0].Unmap()
-		resolved = append(resolved, &net.UDPAddr{
-			IP:   net.IP(ip.AsSlice()),
-			Port: int(ep.Port),
-			Zone: ip.Zone(),
-		})
+		limit := min(len(ips), maxResolvedIPsPerEndpoint)
+		for _, ip := range ips[:limit] {
+			addAddr(ip, ep.Port)
+		}
+	}
+	if len(resolved) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, E.New("no address resolved for tsubasa servers")
 	}
 	return resolved, nil
 }
@@ -589,11 +623,17 @@ func (o *Outbound) resolveAlso(ctx context.Context, targets []alsoTarget) ([]net
 			continue
 		}
 		if o.dnsRouter == nil {
-			return nil, E.New("missing DNS router for tsubasa also host ", t.host)
+			if o.logger != nil {
+				o.logger.Warn("missing DNS router for tsubasa also host ", t.host)
+			}
+			continue
 		}
 		ips, err := o.dnsRouter.Lookup(ctx, t.host, o.dnsOptions)
 		if err != nil {
-			return nil, E.Cause(err, "resolve tsubasa also host ", t.host)
+			if o.logger != nil {
+				o.logger.Warn("resolve tsubasa also host ", t.host, ": ", err)
+			}
+			continue
 		}
 		for _, ip := range ips {
 			result = append(result, netip.AddrPortFrom(ip.Unmap(), t.port))

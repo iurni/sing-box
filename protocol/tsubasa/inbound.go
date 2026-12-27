@@ -93,8 +93,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 
 	useRelayWire := cfg.Transport != "udp" || options.ListenPortEnd != 0 || options.Workers > 1
-	if useRelayWire && options.ListenPort == 0 {
-		return nil, E.New("listen_port must be set for transport=", cfg.Transport, ", port ranges, or workers > 1")
+	if useRelayWire {
+		if options.ListenPort == 0 {
+			return nil, E.New("listen_port must be set for transport=", cfg.Transport, ", port ranges, or workers > 1")
+		}
+		if options.BindInterface != "" || options.RoutingMark != 0 || options.NetNs != "" {
+			return nil, E.New("tsubasa inbound bind_interface, routing_mark, and netns require single-port udp with workers <= 1")
+		}
 	}
 
 	return &Inbound{
