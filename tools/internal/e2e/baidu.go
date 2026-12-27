@@ -48,13 +48,30 @@ func readUntil(conn net.Conn, delimiter []byte, timeout time.Duration) ([]byte, 
 	}
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func stopProcess(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	done := make(chan struct{})
 	go func() {
-		_, _ = cmd.Process.Wait()
+		_ = cmd.Wait()
 		close(done)
 	}()
 	_ = cmd.Process.Signal(os.Interrupt)
@@ -199,7 +216,7 @@ func RunBaidu(binaryPath string) error {
 		return err
 	}
 
-	var logBuf bytes.Buffer
+	var logBuf lockedBuffer
 	cmd := exec.Command(binary, "run", "-c", cfgPath)
 	cmd.Stdout = &logBuf
 	cmd.Stderr = &logBuf

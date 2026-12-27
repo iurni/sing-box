@@ -487,7 +487,9 @@ func Prepare(opts PrepareOptions) (PrepareResult, error) {
 		return PrepareResult{}, err
 	}
 	if cmp <= 0 {
-		_ = executil.WriteGitHubOutput(map[string]any{"changed": false, "tag": tag, "previous": previous}, true)
+		if err := executil.WriteGitHubOutput(map[string]any{"changed": false, "tag": tag, "previous": previous}, true); err != nil {
+			return PrepareResult{}, err
+		}
 		return PrepareResult{Changed: false, Tag: tag, Previous: previous}, nil
 	}
 	if _, err := executil.Git(cwd, "merge-base", "--is-ancestor", previousCommit, base); err != nil {
@@ -505,9 +507,11 @@ func Prepare(opts PrepareOptions) (PrepareResult, error) {
 		return PrepareResult{}, err
 	}
 	if opts.DryRun {
-		_ = executil.WriteGitHubOutput(map[string]any{
+		if err := executil.WriteGitHubOutput(map[string]any{
 			"changed": true, "dry_run": true, "tag": tag, "previous": previous, "base": base, "upstream_commit": releaseCommit,
-		}, true)
+		}, true); err != nil {
+			return PrepareResult{}, err
+		}
 		return PrepareResult{Changed: true, Tag: tag, Previous: previous, Base: base, ReleaseCommit: releaseCommit}, nil
 	}
 	var suffix [6]byte
@@ -577,7 +581,11 @@ func Prepare(opts PrepareOptions) (PrepareResult, error) {
 		return PrepareResult{}, err
 	}
 	_ = os.Remove(receiptPath)
-	_ = executil.WriteGitHubOutput(map[string]any{"changed": true, "tag": tag, "previous": previous, "candidate": candidate}, true)
+	if err := executil.WriteGitHubOutput(map[string]any{"changed": true, "tag": tag, "previous": previous, "candidate": candidate}, true); err != nil {
+		_ = os.Remove(statePath)
+		rollback()
+		return PrepareResult{}, err
+	}
 	return PrepareResult{Changed: true, Tag: tag, Previous: previous, Base: base, ReleaseCommit: releaseCommit, State: state}, nil
 }
 

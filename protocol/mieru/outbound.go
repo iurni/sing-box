@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -27,11 +28,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var _ adapter.Lifecycle = (*Outbound)(nil)
+
 type Outbound struct {
 	outbound.Adapter
 	dialer N.Dialer
 	logger log.ContextLogger
 	client mieruclient.Client
+	mu     sync.Mutex
 }
 
 func RegisterOutbound(registry *outbound.Registry) {
@@ -72,10 +76,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err := c.Store(config); err != nil {
 		return nil, fmt.Errorf("failed to store mieru client config: %w", err)
 	}
-	if err := c.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start mieru client: %w", err)
-	}
-	logger.InfoContext(ctx, "mieru client is started")
 
 	return &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeMieru, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
@@ -83,6 +83,20 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:  logger,
 		client:  c,
 	}, nil
+}
+
+func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.client.Start(); err != nil {
+		return fmt.Errorf("failed to start mieru client: %w", err)
+	}
+	scope.Add(o.Close)
+	o.logger.Info("mieru client is started")
+	return nil
 }
 
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -130,7 +144,12 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (o *Outbound) Close() error {
-	return o.client.Stop()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.client.IsRunning() {
+		return o.client.Stop()
+	}
+	return nil
 }
 
 // mieruResolver uses sing-box's DNS router for UDP server hostnames.

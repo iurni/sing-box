@@ -2,6 +2,7 @@ package mieru
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -14,6 +15,8 @@ import (
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
 	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
 	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -110,6 +113,49 @@ func TestValidateMieruV341TCPFragmentTrafficPattern(t *testing.T) {
 	}
 	if serverConfig.Config.GetTrafficPattern().GetTcpFragment().GetTarget() != mierupb.TCPFragmentTarget_TCP_FRAGMENT_TARGET_FIRST_WRITE {
 		t.Fatalf("unexpected TCPFragment target: %v", serverConfig.Config.GetTrafficPattern().GetTcpFragment().GetTarget())
+	}
+}
+
+func TestMieruOutboundLifecycle(t *testing.T) {
+	logger := log.NewNOPFactory().NewLogger("mieru-test")
+	rawOut, err := NewOutbound(context.Background(), nil, logger, "mieru-out", option.MieruOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 12345},
+		Transport:     "TCP",
+		UserName:      "test-user",
+		Password:      "test-password",
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out, ok := rawOut.(*Outbound)
+	if !ok {
+		t.Fatalf("NewOutbound returned %T, want *Outbound", rawOut)
+	}
+	// NewOutbound must not start the mieru client so checkConfig / sing-box check never leaks goroutines.
+	if out.client.IsRunning() {
+		t.Fatal("mieru client started during NewOutbound before adapter.StartStateStart")
+	}
+	scope := adapter.NewScope(context.Background(), logger)
+	if err := scope.Start("outbound/mieru[mieru-out]", out, adapter.StartStateInitialize); err != nil {
+		t.Fatalf("Start(Initialize): %v", err)
+	}
+	if out.client.IsRunning() {
+		t.Fatal("mieru client started during StartStateInitialize")
+	}
+	if err := scope.Start("outbound/mieru[mieru-out]", out, adapter.StartStateStart); err != nil {
+		t.Fatalf("Start(Start): %v", err)
+	}
+	if !out.client.IsRunning() {
+		t.Fatal("mieru client is not running after StartStateStart")
+	}
+	if err := scope.Close(); err != nil {
+		t.Fatalf("scope.Close: %v", err)
+	}
+	if out.client.IsRunning() {
+		t.Fatal("mieru client still running after scope.Close")
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent, got %v", err)
 	}
 }
 
