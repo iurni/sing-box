@@ -3,9 +3,11 @@ package mieru
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -71,11 +73,17 @@ func (c *mieruBufferedConn) rawRead(p []byte) (int, error) {
 	if !c.hasApplied || !c.pendingDeadline.Equal(c.appliedDeadline) {
 		deadline := c.pendingDeadline
 		if err := c.Conn.SetReadDeadline(deadline); err != nil {
-			c.deadlineMu.Unlock()
-			return 0, err
+			// TFO slowOpenConn returns os.ErrInvalid for SetReadDeadline before
+			// the first Write establishes the underlying TCPConn; defer applying
+			// the deadline until the socket is created.
+			if !(errors.Is(err, os.ErrInvalid) && N.NeedHandshakeForWrite(c.Conn)) {
+				c.deadlineMu.Unlock()
+				return 0, err
+			}
+		} else {
+			c.appliedDeadline = deadline
+			c.hasApplied = true
 		}
-		c.appliedDeadline = deadline
-		c.hasApplied = true
 	}
 	c.reading = true
 	c.deadlineMu.Unlock()
@@ -98,6 +106,8 @@ func (c *mieruBufferedConn) SetReadDeadline(t time.Time) error {
 		if err == nil {
 			c.appliedDeadline = t
 			c.hasApplied = true
+		} else if errors.Is(err, os.ErrInvalid) && N.NeedHandshakeForWrite(c.Conn) {
+			err = nil
 		}
 		c.deadlineMu.Unlock()
 		return err
@@ -115,6 +125,8 @@ func (c *mieruBufferedConn) SetDeadline(t time.Time) error {
 	if err == nil {
 		c.appliedDeadline = t
 		c.hasApplied = true
+	} else if errors.Is(err, os.ErrInvalid) && N.NeedHandshakeForWrite(c.Conn) {
+		err = nil
 	}
 	c.deadlineMu.Unlock()
 	return err
@@ -124,6 +136,69 @@ func (c *mieruBufferedConn) Upstream() any {
 	return c.Conn
 }
 
+// mieruUDPClientPacketConn wraps an outbound UDP underlay net.PacketConn so
+// PacketUnderlay's strict `addr.String() != u.serverAddr.String()` check never
+// drops valid replies due to IPv4-mapped IPv6 or Socksaddr formatting, and
+// transparently NAT-rewrites addresses when multi-IP DNS failover switches to
+// an alternate resolved IP.
+type mieruUDPClientPacketConn struct {
+	net.PacketConn
+	expectedUDP *net.UDPAddr
+	expectedAP  netip.AddrPort
+	actualUDP   *net.UDPAddr
+	actualAP    netip.AddrPort
+	translate   bool
+}
+
+func newMieruUDPClientPacketConn(conn net.PacketConn, expected, actual netip.AddrPort) net.PacketConn {
+	expected = netip.AddrPortFrom(expected.Addr().Unmap(), expected.Port())
+	actual = netip.AddrPortFrom(actual.Addr().Unmap(), actual.Port())
+	return &mieruUDPClientPacketConn{
+		PacketConn:  conn,
+		expectedUDP: net.UDPAddrFromAddrPort(expected),
+		expectedAP:  expected,
+		actualUDP:   net.UDPAddrFromAddrPort(actual),
+		actualAP:    actual,
+		translate:   expected != actual,
+	}
+}
+
+func (c *mieruUDPClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err != nil {
+		return n, addr, err
+	}
+	if addr == nil {
+		return n, nil, nil
+	}
+	sa := M.SocksaddrFromNet(addr).Unwrap()
+	if !sa.IsIP() {
+		return n, addr, nil
+	}
+	ap := sa.AddrPort()
+	if c.translate && ap == c.actualAP {
+		return n, c.expectedUDP, nil
+	}
+	if ap == c.expectedAP {
+		return n, c.expectedUDP, nil
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
+}
+
+func (c *mieruUDPClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.translate && addr != nil {
+		sa := M.SocksaddrFromNet(addr).Unwrap()
+		if sa.IsIP() && sa.AddrPort() == c.expectedAP {
+			return c.PacketConn.WriteTo(p, c.actualUDP)
+		}
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *mieruUDPClientPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
 // mieruPacketConn implements N.NetPacketConn directly over a mieru UDP-over-stream
 // session using the PacketOverStreamTunnel + SOCKS5 UDP associate wire format:
 //
@@ -131,9 +206,21 @@ func (c *mieruBufferedConn) Upstream() any {
 //
 // Pre-declaring FrontHeadroom, RearHeadroom, and ReaderOverhead lets sing's
 // CopyPacket loop frame and unframe datagrams in-place with zero payload copies.
+// When constructed with earlyReq, the initial SOCKS5 UDP ASSOCIATE request is
+// prepended to the first WritePacket (0-RTT) and the server's SOCKS5 reply is
+// consumed lazily before the first framed datagram is read.
 type mieruPacketConn struct {
 	net.Conn
 	reader *bufio.Reader
+
+	earlyReq []byte
+	writeMu  sync.Mutex
+	reqSent  atomic.Bool
+	reqErr   error
+
+	readMu   sync.Mutex
+	respRead atomic.Bool
+	resp     socks5ResponseReader
 }
 
 var (
@@ -141,6 +228,8 @@ var (
 	_ N.FrontHeadroom  = (*mieruPacketConn)(nil)
 	_ N.RearHeadroom   = (*mieruPacketConn)(nil)
 	_ N.ReaderOverhead = (*mieruPacketConn)(nil)
+	_ N.EarlyConn      = (*mieruPacketConn)(nil)
+	_ N.EarlyWriter    = (*mieruPacketConn)(nil)
 )
 
 func newMieruPacketConn(conn net.Conn) *mieruPacketConn {
@@ -150,8 +239,28 @@ func newMieruPacketConn(conn net.Conn) *mieruPacketConn {
 	}
 }
 
+func newMieruEarlyPacketConn(conn net.Conn, earlyReq []byte) *mieruPacketConn {
+	return &mieruPacketConn{
+		Conn:     conn,
+		reader:   bufio.NewReaderSize(conn, mieruPacketReadBufferSize),
+		earlyReq: earlyReq,
+	}
+}
+
+func (c *mieruPacketConn) NeedHandshake() bool {
+	return c.earlyReq != nil && !c.reqSent.Load()
+}
+
+func (c *mieruPacketConn) NeedHandshakeForWrite() bool {
+	return c.earlyReq != nil && !c.reqSent.Load()
+}
+
 func (c *mieruPacketConn) FrontHeadroom() int {
-	return mieruFrameHeaderLen + mieruSocks5HeaderLen + M.MaxSocksaddrLength
+	base := mieruFrameHeaderLen + mieruSocks5HeaderLen + M.MaxSocksaddrLength
+	if c.earlyReq != nil && !c.reqSent.Load() {
+		return len(c.earlyReq) + base
+	}
+	return base
 }
 
 func (c *mieruPacketConn) RearHeadroom() int {
@@ -162,7 +271,29 @@ func (c *mieruPacketConn) ReaderOverhead() int {
 	return mieruSocks5HeaderLen + M.MaxSocksaddrLength + mieruFrameTrailerLen
 }
 
+func (c *mieruPacketConn) ensureEarlyResponseRead() error {
+	if c.earlyReq == nil || c.respRead.Load() {
+		return c.resp.headerErr
+	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.respRead.Load() {
+		return c.resp.headerErr
+	}
+	if err := c.resp.readFrom(c.reader); err != nil {
+		if c.resp.done {
+			c.respRead.Store(true)
+		}
+		return err
+	}
+	c.respRead.Store(true)
+	return nil
+}
+
 func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	if err = c.ensureEarlyResponseRead(); err != nil {
+		return M.Socksaddr{}, err
+	}
 	var frameHeader [mieruFrameHeaderLen]byte
 	if _, err = io.ReadFull(c.reader, frameHeader[:]); err != nil {
 		return M.Socksaddr{}, err
@@ -239,18 +370,42 @@ func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 		buffer.Release()
 		return fmt.Errorf("packet length %d is larger than maximum length %d", frameLen, mieruMaxFrameLen)
 	}
-	frontLen := mieruFrameHeaderLen + socksHeaderLen
-	buffer = N.ReadWaitOptions{FrontHeadroom: frontLen, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
+	frameFrontLen := mieruFrameHeaderLen + socksHeaderLen
+
+	if c.earlyReq != nil && !c.reqSent.Load() {
+		c.writeMu.Lock()
+		if !c.reqSent.Load() {
+			totalFront := len(c.earlyReq) + frameFrontLen
+			buffer = N.ReadWaitOptions{FrontHeadroom: totalFront, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
+			header := buf.With(buffer.ExtendHeader(totalFront))
+			common.Must1(header.Write(c.earlyReq))
+			err := encodeSocks5UDPFrameHeader(header, frameLen, destination)
+			if err == nil {
+				common.Must(buffer.WriteByte(mieruPacketSuffix))
+				_, err = c.Conn.Write(buffer.Bytes())
+			}
+			buffer.Release()
+			c.reqErr = err
+			c.reqSent.Store(true)
+			c.writeMu.Unlock()
+			return err
+		}
+		earlyErr := c.reqErr
+		c.writeMu.Unlock()
+		if earlyErr != nil {
+			buffer.Release()
+			return earlyErr
+		}
+	} else if c.earlyReq != nil && c.reqErr != nil {
+		buffer.Release()
+		return c.reqErr
+	}
+
+	buffer = N.ReadWaitOptions{FrontHeadroom: frameFrontLen, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
 	defer buffer.Release()
 
-	header := buf.With(buffer.ExtendHeader(frontLen))
-	common.Must(
-		header.WriteByte(mieruPacketPrefix),
-		header.WriteByte(byte(frameLen>>8)),
-		header.WriteByte(byte(frameLen)),
-		header.WriteZeroN(mieruSocks5HeaderLen),
-	)
-	if err := M.SocksaddrSerializer.WriteAddrPort(header, destination); err != nil {
+	header := buf.With(buffer.ExtendHeader(frameFrontLen))
+	if err := encodeSocks5UDPFrameHeader(header, frameLen, destination); err != nil {
 		return err
 	}
 	common.Must(buffer.WriteByte(mieruPacketSuffix))
@@ -287,6 +442,9 @@ func (c *mieruPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		return 0, fmt.Errorf("packet length %d is larger than maximum length %d", frameLen, mieruMaxFrameLen)
 	}
 	frontLen := mieruFrameHeaderLen + socksHeaderLen
+	if c.earlyReq != nil && !c.reqSent.Load() {
+		frontLen += len(c.earlyReq)
+	}
 	buffer := buf.NewSize(frontLen + len(p) + mieruFrameTrailerLen)
 	buffer.Resize(frontLen, 0)
 	common.Must1(buffer.Write(p))
@@ -308,11 +466,20 @@ var (
 	_ N.FrontHeadroom  = (*mieruBoundPacketConn)(nil)
 	_ N.RearHeadroom   = (*mieruBoundPacketConn)(nil)
 	_ N.ReaderOverhead = (*mieruBoundPacketConn)(nil)
+	_ N.EarlyConn      = (*mieruBoundPacketConn)(nil)
+	_ N.EarlyWriter    = (*mieruBoundPacketConn)(nil)
 )
 
 func newMieruBoundPacketConn(conn net.Conn, destination M.Socksaddr) *mieruBoundPacketConn {
 	return &mieruBoundPacketConn{
 		mieruPacketConn: newMieruPacketConn(conn),
+		destination:     destination.Unwrap(),
+	}
+}
+
+func newMieruEarlyBoundPacketConn(conn net.Conn, earlyReq []byte, destination M.Socksaddr) *mieruBoundPacketConn {
+	return &mieruBoundPacketConn{
+		mieruPacketConn: newMieruEarlyPacketConn(conn, earlyReq),
 		destination:     destination.Unwrap(),
 	}
 }

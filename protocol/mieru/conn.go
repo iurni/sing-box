@@ -1,0 +1,546 @@
+package mieru
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+
+	mierucommon "github.com/enfein/mieru/v3/apis/common"
+	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
+	mierulog "github.com/enfein/mieru/v3/pkg/log"
+	mierustderror "github.com/enfein/mieru/v3/pkg/stderror"
+)
+
+const defaultHandshakeTimeout = 10 * time.Second
+
+var disableMieruLogOnce sync.Once
+
+// disableMieruLogging suppresses mieru's global package logger, matching what
+// github.com/enfein/mieru/v3/apis/{client,server} do in their constructors.
+func disableMieruLogging() {
+	disableMieruLogOnce.Do(func() {
+		mierulog.SetFormatter(&mierulog.NilFormatter{})
+	})
+}
+
+func translateMieruError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, mierustderror.ErrTimeout) {
+		return os.ErrDeadlineExceeded
+	}
+	return err
+}
+
+// mieruSessionConn adapts a mieru *protocol.Session (net.Conn) to sing-box's
+// native net.Conn / N.ExtendedConn contract:
+//   - preserves persistent SetReadDeadline / SetWriteDeadline across calls
+//     (mieru Session clears its internal deadline on every Read/Write)
+//   - translates mieru's stderror.ErrTimeout into os.ErrDeadlineExceeded so
+//     sing-box sniffing, kickWriteHandshake, and E.IsTimeout work reliably
+//   - optionally notifies an onClose hook once for outbound stream ref-counting
+type mieruSessionConn struct {
+	net.Conn
+	readDeadline  atomic.Int64 // UnixNano, 0 = none
+	writeDeadline atomic.Int64 // UnixNano, 0 = none
+	closeOnce     sync.Once
+	onClose       func()
+}
+
+var (
+	_ N.ExtendedConn          = (*mieruSessionConn)(nil)
+	_ mierucommon.UserContext = (*mieruSessionConn)(nil)
+)
+
+func newMieruSessionConn(conn net.Conn, onClose func()) *mieruSessionConn {
+	return &mieruSessionConn{
+		Conn:    conn,
+		onClose: onClose,
+	}
+}
+
+func (c *mieruSessionConn) Read(p []byte) (int, error) {
+	if rd := c.readDeadline.Load(); rd != 0 {
+		deadline := time.Unix(0, rd)
+		if !time.Now().Before(deadline) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		_ = c.Conn.SetReadDeadline(deadline)
+	} else {
+		_ = c.Conn.SetReadDeadline(time.Time{})
+	}
+	n, err := c.Conn.Read(p)
+	return n, translateMieruError(err)
+}
+
+func (c *mieruSessionConn) Write(p []byte) (int, error) {
+	if wd := c.writeDeadline.Load(); wd != 0 {
+		deadline := time.Unix(0, wd)
+		if !time.Now().Before(deadline) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		_ = c.Conn.SetWriteDeadline(deadline)
+	} else {
+		_ = c.Conn.SetWriteDeadline(time.Time{})
+	}
+	n, err := c.Conn.Write(p)
+	return n, translateMieruError(err)
+}
+
+func (c *mieruSessionConn) ReadBuffer(buffer *buf.Buffer) error {
+	n, err := c.Read(buffer.FreeBytes())
+	if err != nil {
+		return err
+	}
+	buffer.Truncate(n)
+	return nil
+}
+
+func (c *mieruSessionConn) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	_, err := c.Write(buffer.Bytes())
+	return err
+}
+
+func (c *mieruSessionConn) SetDeadline(t time.Time) error {
+	var ns int64
+	if !t.IsZero() {
+		ns = t.UnixNano()
+		if ns == 0 {
+			ns = 1
+		}
+	}
+	c.readDeadline.Store(ns)
+	c.writeDeadline.Store(ns)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *mieruSessionConn) SetReadDeadline(t time.Time) error {
+	var ns int64
+	if !t.IsZero() {
+		ns = t.UnixNano()
+		if ns == 0 {
+			ns = 1
+		}
+	}
+	c.readDeadline.Store(ns)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *mieruSessionConn) SetWriteDeadline(t time.Time) error {
+	var ns int64
+	if !t.IsZero() {
+		ns = t.UnixNano()
+		if ns == 0 {
+			ns = 1
+		}
+	}
+	c.writeDeadline.Store(ns)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *mieruSessionConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+
+func (c *mieruSessionConn) UserName() string {
+	if userCtx, ok := c.Conn.(mierucommon.UserContext); ok {
+		return userCtx.UserName()
+	}
+	return ""
+}
+
+func (c *mieruSessionConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *mieruSessionConn) ReaderReplaceable() bool {
+	return false
+}
+
+func (c *mieruSessionConn) WriterReplaceable() bool {
+	return false
+}
+
+func encodeSocks5Request(command byte, destination M.Socksaddr) ([]byte, error) {
+	destination = destination.Unwrap()
+	if command == mieruconstant.Socks5UDPAssociateCmd && !destination.IsValid() {
+		destination = M.SocksaddrFrom(netip.IPv4Unspecified(), 0)
+	}
+	if !destination.IsValid() {
+		return nil, fmt.Errorf("invalid destination address")
+	}
+	if destination.IsDomain() && len(destination.Fqdn) > 255 {
+		return nil, fmt.Errorf("destination domain name exceeds 255 bytes")
+	}
+	b := buf.NewSize(3 + M.SocksaddrSerializer.AddrPortLen(destination))
+	defer b.Release()
+	common.Must(
+		b.WriteByte(mieruconstant.Socks5Version),
+		b.WriteByte(command),
+		b.WriteByte(0x00),
+	)
+	if err := M.SocksaddrSerializer.WriteAddrPort(b, destination); err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), b.Bytes()...), nil
+}
+
+// socks5ResponseReader incrementally reads and validates a SOCKS5 reply so that
+// a transient read deadline timeout partway through the header never corrupts
+// framing on retry.
+type socks5ResponseReader struct {
+	buf       [4 + 256 + 2]byte
+	have      int
+	need      int // 0 until header (and domain length if FQDN) is parsed
+	done      bool
+	headerErr error
+}
+
+func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
+	if r.done {
+		return r.headerErr
+	}
+	for {
+		// Step 1: read fixed 4-byte header: VER, REP, RSV, ATYP.
+		if r.have < 4 {
+			n, err := reader.Read(r.buf[r.have:4])
+			r.have += n
+			if err != nil {
+				return err
+			}
+			if r.have < 4 {
+				continue
+			}
+			if r.buf[0] != mieruconstant.Socks5Version {
+				r.done = true
+				r.headerErr = fmt.Errorf("invalid socks5 version: %d", r.buf[0])
+				return r.headerErr
+			}
+			switch r.buf[3] {
+			case mieruconstant.Socks5IPv4Address:
+				r.need = 4 + 4 + 2
+			case mieruconstant.Socks5IPv6Address:
+				r.need = 4 + 16 + 2
+			case mieruconstant.Socks5FQDNAddress:
+				r.need = 0 // need 1 more byte for FQDN length
+			default:
+				r.done = true
+				r.headerErr = fmt.Errorf("unrecognized socks5 address type: %d", r.buf[3])
+				return r.headerErr
+			}
+		}
+
+		// Step 2: if ATYP == FQDN, read the 1-byte length prefix.
+		if r.need == 0 {
+			n, err := reader.Read(r.buf[4:5])
+			r.have += n
+			if err != nil {
+				return err
+			}
+			if r.have < 5 {
+				continue
+			}
+			r.need = 5 + int(r.buf[4]) + 2
+		}
+
+		// Step 3: read remaining address + port bytes.
+		if r.have < r.need {
+			n, err := reader.Read(r.buf[r.have:r.need])
+			r.have += n
+			if err != nil {
+				return err
+			}
+			if r.have < r.need {
+				continue
+			}
+		}
+
+		r.done = true
+		if reply := r.buf[1]; reply != mieruconstant.Socks5ReplySuccess {
+			r.headerErr = fmt.Errorf("server returned socks5 error code %d", reply)
+		}
+		return r.headerErr
+	}
+}
+
+func doStandardHandshake(ctx context.Context, conn net.Conn, reqBytes []byte) error {
+	deadline := time.Now().Add(defaultHandshakeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer func() {
+		if stop() {
+			_ = conn.SetDeadline(time.Time{})
+		}
+	}()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if _, err := conn.Write(reqBytes); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("failed to write socks5 connection request to the server: %w", err)
+	}
+	var resp socks5ResponseReader
+	if err := resp.readFrom(conn); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("failed to read socks5 connection response from the server: %w", err)
+	}
+	return nil
+}
+
+// mieruEarlyConn implements native sing-box 0-RTT early data over a mieru
+// session: the SOCKS5 CONNECT request is piggybacked onto the first Write
+// (alongside the first payload, which mieru's Session.Write also piggybacks
+// onto openSessionRequest when <= 1024 bytes), and the server's SOCKS5 reply
+// is consumed lazily on the first Read.
+//
+// Server-speaks-first protocols never deadlock: ConnectionManager calls
+// Write(nil) via N.EarlyWriter after ReadPayloadTimeout, and direct Read calls
+// before Write also flush the SOCKS5 request automatically.
+type mieruEarlyConn struct {
+	*mieruSessionConn
+	reqBytes []byte
+
+	writeMu sync.Mutex
+	reqSent atomic.Bool
+	reqErr  error
+
+	readMu   sync.Mutex
+	respRead atomic.Bool
+	resp     socks5ResponseReader
+}
+
+var (
+	_ N.EarlyWriter   = (*mieruEarlyConn)(nil)
+	_ N.EarlyConn     = (*mieruEarlyConn)(nil)
+	_ N.ExtendedConn  = (*mieruEarlyConn)(nil)
+	_ N.FrontHeadroom = (*mieruEarlyConn)(nil)
+)
+
+func newMieruEarlyConn(conn *mieruSessionConn, reqBytes []byte) *mieruEarlyConn {
+	return &mieruEarlyConn{
+		mieruSessionConn: conn,
+		reqBytes:         reqBytes,
+	}
+}
+
+func (c *mieruEarlyConn) NeedHandshake() bool {
+	return !c.reqSent.Load()
+}
+
+func (c *mieruEarlyConn) NeedHandshakeForWrite() bool {
+	return !c.reqSent.Load()
+}
+
+func (c *mieruEarlyConn) FrontHeadroom() int {
+	if !c.reqSent.Load() {
+		return len(c.reqBytes)
+	}
+	return 0
+}
+
+func (c *mieruEarlyConn) ensureRequestSent() error {
+	if c.reqSent.Load() {
+		return c.reqErr
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.reqSent.Load() {
+		return c.reqErr
+	}
+	_, err := c.mieruSessionConn.Write(c.reqBytes)
+	if err != nil {
+		err = fmt.Errorf("failed to write socks5 connection request to the server: %w", err)
+	}
+	c.reqErr = err
+	c.reqSent.Store(true)
+	return err
+}
+
+func (c *mieruEarlyConn) Write(p []byte) (int, error) {
+	if c.reqSent.Load() {
+		if c.reqErr != nil {
+			return 0, c.reqErr
+		}
+		return c.mieruSessionConn.Write(p)
+	}
+	c.writeMu.Lock()
+	if c.reqSent.Load() {
+		err := c.reqErr
+		c.writeMu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		return c.mieruSessionConn.Write(p)
+	}
+	var payload []byte
+	var owned *buf.Buffer
+	if len(p) == 0 {
+		payload = c.reqBytes
+	} else {
+		owned = buf.NewSize(len(c.reqBytes) + len(p))
+		common.Must1(owned.Write(c.reqBytes))
+		common.Must1(owned.Write(p))
+		payload = owned.Bytes()
+	}
+	_, err := c.mieruSessionConn.Write(payload)
+	if owned != nil {
+		owned.Release()
+	}
+	if err != nil {
+		err = fmt.Errorf("failed to write socks5 connection request to the server: %w", err)
+	}
+	c.reqErr = err
+	c.reqSent.Store(true)
+	c.writeMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *mieruEarlyConn) WriteBuffer(buffer *buf.Buffer) error {
+	if c.reqSent.Load() {
+		if c.reqErr != nil {
+			buffer.Release()
+			return c.reqErr
+		}
+		return c.mieruSessionConn.WriteBuffer(buffer)
+	}
+	c.writeMu.Lock()
+	if c.reqSent.Load() {
+		err := c.reqErr
+		c.writeMu.Unlock()
+		if err != nil {
+			buffer.Release()
+			return err
+		}
+		return c.mieruSessionConn.WriteBuffer(buffer)
+	}
+	buffer = N.ReadWaitOptions{FrontHeadroom: len(c.reqBytes)}.Copy(buffer)
+	copy(buffer.ExtendHeader(len(c.reqBytes)), c.reqBytes)
+	err := c.mieruSessionConn.WriteBuffer(buffer)
+	if err != nil {
+		err = fmt.Errorf("failed to write socks5 connection request to the server: %w", err)
+	}
+	c.reqErr = err
+	c.reqSent.Store(true)
+	c.writeMu.Unlock()
+	return err
+}
+
+func (c *mieruEarlyConn) ensureResponseRead() error {
+	if c.respRead.Load() {
+		return c.resp.headerErr
+	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.respRead.Load() {
+		return c.resp.headerErr
+	}
+	if err := c.ensureRequestSent(); err != nil {
+		return err
+	}
+	if err := c.resp.readFrom(c.mieruSessionConn); err != nil {
+		if c.resp.done {
+			c.respRead.Store(true)
+		}
+		return err
+	}
+	c.respRead.Store(true)
+	return nil
+}
+
+func (c *mieruEarlyConn) Read(p []byte) (int, error) {
+	if err := c.ensureResponseRead(); err != nil {
+		return 0, err
+	}
+	return c.mieruSessionConn.Read(p)
+}
+
+func (c *mieruEarlyConn) ReadBuffer(buffer *buf.Buffer) error {
+	if err := c.ensureResponseRead(); err != nil {
+		return err
+	}
+	return c.mieruSessionConn.ReadBuffer(buffer)
+}
+
+func (c *mieruEarlyConn) Upstream() any {
+	return c.mieruSessionConn
+}
+
+func (c *mieruEarlyConn) ReaderReplaceable() bool {
+	return c.respRead.Load() && c.resp.headerErr == nil
+}
+
+func (c *mieruEarlyConn) WriterReplaceable() bool {
+	return c.reqSent.Load() && c.reqErr == nil
+}
+
+// writeSocks5SuccessResponse writes a minimal SOCKS5 success reply (0.0.0.0:0)
+// to an inbound mieru session in a single Write call.
+func writeSocks5SuccessResponse(w io.Writer) error {
+	var resp [10]byte
+	resp[0] = mieruconstant.Socks5Version
+	resp[1] = mieruconstant.Socks5ReplySuccess
+	resp[2] = 0x00
+	resp[3] = mieruconstant.Socks5IPv4Address
+	// IPv4 0.0.0.0 and port 0 are already zero-initialized.
+	_, err := w.Write(resp[:])
+	return err
+}
+
+// readSocks5Request reads a SOCKS5 CONNECT or UDP ASSOCIATE request from an
+// inbound mieru session and returns the command and unwrapped destination.
+func readSocks5Request(r io.Reader) (command byte, destination M.Socksaddr, err error) {
+	var header [3]byte
+	if _, err = io.ReadFull(r, header[:]); err != nil {
+		return 0, M.Socksaddr{}, err
+	}
+	if header[0] != mieruconstant.Socks5Version {
+		return 0, M.Socksaddr{}, fmt.Errorf("invalid socks5 version: %d", header[0])
+	}
+	command = header[1]
+	destination, err = M.SocksaddrSerializer.ReadAddrPort(r)
+	if err != nil {
+		return 0, M.Socksaddr{}, err
+	}
+	return command, destination.Unwrap(), nil
+}
+
+func encodeSocks5UDPFrameHeader(header *buf.Buffer, frameLen int, destination M.Socksaddr) error {
+	var prefix [mieruFrameHeaderLen + mieruSocks5HeaderLen]byte
+	prefix[0] = mieruPacketPrefix
+	binary.BigEndian.PutUint16(prefix[1:3], uint16(frameLen))
+	// prefix[3..5] = 0x00 0x00 0x00 (SOCKS5 UDP RSV + FRAG)
+	common.Must1(header.Write(prefix[:]))
+	return M.SocksaddrSerializer.WriteAddrPort(header, destination)
+}

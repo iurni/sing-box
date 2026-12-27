@@ -115,6 +115,7 @@ func exerciseMieruTransport(binaryPath, transport string, tcpEchoPort, udpEchoPo
 		"inbounds": []any{
 			map[string]any{
 				"type": "mieru", "tag": "server", "listen": "127.0.0.1", "listen_port": mieruPort,
+				"reuse_addr": true, "udp_timeout": "30s",
 				"transport": transport, "users": []any{map[string]any{"name": "test-user", "password": "test-password"}},
 			},
 			map[string]any{"type": "socks", "tag": "client", "listen": "127.0.0.1", "listen_port": socksPort},

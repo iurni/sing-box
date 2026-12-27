@@ -2,28 +2,38 @@ package mieru
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/uot"
+	"github.com/sagernet/sing-box/common/winsock"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
 	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
-	mierumodel "github.com/enfein/mieru/v3/apis/model"
-	mieruserver "github.com/enfein/mieru/v3/apis/server"
 	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
+	"github.com/enfein/mieru/v3/pkg/appctl/appctlcommon"
 	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	mierupkgcommon "github.com/enfein/mieru/v3/pkg/common"
+	mieruprotocol "github.com/enfein/mieru/v3/pkg/protocol"
 	"google.golang.org/protobuf/proto"
 )
+
+var _ adapter.Lifecycle = (*Inbound)(nil)
 
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.MieruInboundOptions](registry, C.TypeMieru, NewInbound)
@@ -31,34 +41,45 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type Inbound struct {
 	inbound.Adapter
-	ctx    context.Context
-	router adapter.ConnectionRouterEx
-	logger log.ContextLogger
-	server mieruserver.Server
+	ctx            context.Context
+	router         adapter.ConnectionRouterEx
+	logger         log.ContextLogger
+	listenOptions  option.ListenOptions
+	udpTimeout     time.Duration
+	tcpIdleTimeout time.Duration
+	serverConfig   *mierupb.ServerConfig
+	trafficPattern *mierutp.Config
+	endpoints      []mieruprotocol.UnderlayProperties
 
-	mu sync.Mutex
+	running atomic.Bool
+
+	mu         sync.Mutex
+	mux        *mieruprotocol.Mux
+	acceptDone chan struct{}
+	listeners  []*listener.Listener
+	boundAddrs []net.Addr
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MieruInboundOptions) (adapter.Inbound, error) {
-	config, _, err := buildMieruServerConfig(ctx, options)
+	disableMieruLogging()
+
+	serverConfig, endpoints, trafficPattern, tcpIdleTimeout, udpTimeout, err := buildMieruServerConfig(options)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build mieru server config: %w", err)
 	}
 
-	s := mieruserver.NewServer()
-	if err := s.Store(config); err != nil {
-		return nil, fmt.Errorf("failed to store mieru server config: %w", err)
-	}
-
-	inboundInstance := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeMieru, tag),
-		ctx:     ctx,
-		router:  uot.NewRouter(router, logger),
-		logger:  logger,
-		server:  s,
-	}
-
-	return inboundInstance, nil
+	return &Inbound{
+		Adapter:        inbound.NewAdapter(C.TypeMieru, tag),
+		ctx:            ctx,
+		router:         uot.NewRouter(router, logger),
+		logger:         logger,
+		listenOptions:  options.ListenOptions,
+		udpTimeout:     udpTimeout,
+		tcpIdleTimeout: tcpIdleTimeout,
+		serverConfig:   serverConfig,
+		trafficPattern: trafficPattern,
+		endpoints:      endpoints,
+	}, nil
 }
 
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -69,113 +90,304 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if err := h.server.Start(); err != nil {
+	factory := &mieruListenerFactory{inbound: h}
+	mux := mieruprotocol.NewMux(false)
+	mux.SetStreamListenerFactory(factory).
+		SetPacketListenerFactory(factory).
+		SetTrafficPattern(h.trafficPattern).
+		SetServerUsers(appctlcommon.UserListToMap(h.serverConfig.GetUsers())).
+		SetServerTCPIdleTimeout(h.tcpIdleTimeout).
+		SetEndpoints(h.endpoints)
+
+	if err := mux.Start(); err != nil {
+		factory.closeAll()
 		return fmt.Errorf("failed to start mieru server: %w", err)
 	}
+
+	acceptDone := make(chan struct{})
+	h.mux = mux
+	h.acceptDone = acceptDone
+	h.listeners, h.boundAddrs = factory.take()
+	h.running.Store(true)
 	scope.Add(h.Close)
 
-	h.logger.Info("mieru server is started")
-	go h.acceptLoop()
+	if addr := h.localAddrLocked(); addr != nil {
+		h.logger.Info("mieru server started at ", addr)
+	} else {
+		h.logger.Info("mieru server is started")
+	}
+	go h.acceptLoop(mux, acceptDone)
 	return nil
 }
 
 func (h *Inbound) Close() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.running.Store(false)
 
-	if h.server.IsRunning() {
-		return h.server.Stop()
+	h.mu.Lock()
+	mux := h.mux
+	acceptDone := h.acceptDone
+	listeners := h.listeners
+	h.mux = nil
+	h.acceptDone = nil
+	h.listeners = nil
+	h.boundAddrs = nil
+	h.mu.Unlock()
+
+	var errs []error
+	if mux != nil {
+		if err := mux.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	for _, l := range listeners {
+		if err := l.Close(); err != nil && !E.IsClosed(err) {
+			errs = append(errs, err)
+		}
+	}
+	if acceptDone != nil {
+		<-acceptDone
+	}
+	return E.Errors(errs...)
 }
 
-func (h *Inbound) acceptLoop() {
+// LocalAddr returns the first active listening address once started, or nil if stopped.
+func (h *Inbound) LocalAddr() net.Addr {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.localAddrLocked()
+}
+
+func (h *Inbound) localAddrLocked() net.Addr {
+	if len(h.boundAddrs) == 0 {
+		return nil
+	}
+	return h.boundAddrs[0]
+}
+
+func (h *Inbound) acceptLoop(mux *mieruprotocol.Mux, done chan struct{}) {
+	defer close(done)
 	for {
-		conn, request, err := h.server.Accept()
+		rawConn, err := mux.Accept()
 		if err != nil {
-			if !h.server.IsRunning() {
+			if !h.running.Load() || E.IsClosed(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 				return
 			}
 			h.logger.Debug("failed to accept mieru connection: ", err)
 			continue
 		}
-		go h.handleConnection(conn, request)
+		go h.handleConnection(rawConn)
 	}
 }
 
-func (h *Inbound) handleConnection(conn net.Conn, request *mierumodel.Request) {
+func (h *Inbound) handleConnection(rawConn net.Conn) {
 	ctx := log.ContextWithNewID(h.ctx)
+	conn := newMieruSessionConn(rawConn, nil)
 
-	// Send fake SOCKS5 response back to proxy client.
-	resp := &mierumodel.Response{
-		Reply: mieruconstant.Socks5ReplySuccess,
-		BindAddr: mierumodel.AddrSpec{
-			IP:   net.IPv4zero,
-			Port: 0,
-		},
+	_ = conn.SetReadDeadline(time.Now().Add(defaultHandshakeTimeout))
+	command, destination, err := readSocks5Request(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = conn.Close()
+		h.logger.DebugContext(ctx, "failed to read mieru request: ", err)
+		return
 	}
-	if err := resp.WriteToSocks5(conn); err != nil {
-		conn.Close()
+
+	switch command {
+	case mieruconstant.Socks5ConnectCmd:
+		if !destination.IsValid() {
+			_ = conn.Close()
+			h.logger.DebugContext(ctx, "invalid mieru TCP destination")
+			return
+		}
+	case mieruconstant.Socks5UDPAssociateCmd:
+	default:
+		_ = conn.Close()
+		h.logger.WarnContext(ctx, "unsupported mieru command: ", command)
+		return
+	}
+
+	if err := writeSocks5SuccessResponse(conn); err != nil {
+		_ = conn.Close()
 		h.logger.DebugContext(ctx, "failed to write mieru response: ", err)
 		return
 	}
 
-	// Build metadata.
 	var metadata adapter.InboundContext
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-
-	// Parse source address.
+	//nolint:staticcheck
+	metadata.InboundDetour = h.listenOptions.Detour
+	if localAddr := conn.LocalAddr(); localAddr != nil {
+		origin := M.SocksaddrFromNet(localAddr).Unwrap()
+		if origin.IsValid() {
+			//nolint:staticcheck
+			metadata.OriginDestination = origin
+		}
+	}
+	if !metadata.OriginDestination.IsValid() {
+		if addr := h.LocalAddr(); addr != nil {
+			//nolint:staticcheck
+			metadata.OriginDestination = M.SocksaddrFromNet(addr).Unwrap()
+		}
+	}
 	if remoteAddr := conn.RemoteAddr(); remoteAddr != nil {
-		metadata.Source = M.SocksaddrFromNet(remoteAddr)
+		metadata.Source = M.SocksaddrFromNet(remoteAddr).Unwrap()
 	}
+	metadata.Destination = destination
+	metadata.User = conn.UserName()
 
-	// Parse destination from request.
-	if request.DstAddr.FQDN != "" {
-		metadata.Destination = M.Socksaddr{
-			Fqdn: request.DstAddr.FQDN,
-			Port: uint16(request.DstAddr.Port),
-		}
-	} else if request.DstAddr.IP != nil {
-		addr, _ := netip.AddrFromSlice(request.DstAddr.IP)
-		metadata.Destination = M.Socksaddr{
-			Addr: addr.Unmap(),
-			Port: uint16(request.DstAddr.Port),
-		}
-	}
-
-	// Get username from connection.
-	if userCtx, ok := conn.(mierucommon.UserContext); ok {
-		metadata.User = userCtx.UserName()
-	}
-
-	// Handle request.
-	switch request.Command {
+	switch command {
 	case mieruconstant.Socks5ConnectCmd:
-		h.logger.InfoContext(ctx, "inbound TCP connection from ", metadata.Source, " to ", metadata.Destination)
 		if metadata.User != "" {
-			h.logger.InfoContext(ctx, "[", metadata.User, "] inbound TCP connection")
+			h.logger.InfoContext(ctx, "[", metadata.User, "] inbound connection from ", metadata.Source, " to ", metadata.Destination)
+		} else {
+			h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source, " to ", metadata.Destination)
 		}
 		h.router.RouteConnectionEx(ctx, conn, metadata, nil)
 	case mieruconstant.Socks5UDPAssociateCmd:
-		h.logger.InfoContext(ctx, "inbound UDP connection from ", metadata.Source, " to ", metadata.Destination)
+		metadata.UDPTimeout = h.udpTimeout
 		if metadata.User != "" {
-			h.logger.InfoContext(ctx, "[", metadata.User, "] inbound UDP connection")
+			if metadata.Destination.IsValid() {
+				h.logger.InfoContext(ctx, "[", metadata.User, "] inbound packet connection from ", metadata.Source, " to ", metadata.Destination)
+			} else {
+				h.logger.InfoContext(ctx, "[", metadata.User, "] inbound packet connection from ", metadata.Source)
+			}
+		} else if metadata.Destination.IsValid() {
+			h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source, " to ", metadata.Destination)
+		} else {
+			h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
 		}
-		h.handleUDP(ctx, conn, metadata)
-	default:
-		conn.Close()
-		h.logger.WarnContext(ctx, "unsupported mieru command: ", request.Command)
+		h.router.RoutePacketConnectionEx(ctx, newMieruPacketConn(conn), metadata, nil)
 	}
 }
 
-func (h *Inbound) handleUDP(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) {
-	h.router.RoutePacketConnectionEx(ctx, newMieruPacketConn(conn), metadata, nil)
+type mieruListenerFactory struct {
+	inbound    *Inbound
+	mu         sync.Mutex
+	listeners  []*listener.Listener
+	boundAddrs []net.Addr
 }
 
-func buildMieruServerConfig(_ context.Context, options option.MieruInboundOptions) (*mieruserver.ServerConfig, []string, error) {
+var (
+	_ mierucommon.StreamListenerFactory = (*mieruListenerFactory)(nil)
+	_ mierucommon.PacketListenerFactory = (*mieruListenerFactory)(nil)
+)
+
+func (f *mieruListenerFactory) record(l *listener.Listener, addr net.Addr) {
+	f.mu.Lock()
+	f.listeners = append(f.listeners, l)
+	if addr != nil {
+		f.boundAddrs = append(f.boundAddrs, addr)
+	}
+	f.mu.Unlock()
+}
+
+func (f *mieruListenerFactory) take() ([]*listener.Listener, []net.Addr) {
+	f.mu.Lock()
+	listeners := f.listeners
+	addrs := f.boundAddrs
+	f.listeners = nil
+	f.boundAddrs = nil
+	f.mu.Unlock()
+	return listeners, addrs
+}
+
+func (f *mieruListenerFactory) closeAll() {
+	listeners, _ := f.take()
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+}
+
+func (f *mieruListenerFactory) endpointListenOptions(address string) option.ListenOptions {
+	epOpts := f.inbound.listenOptions
+	bindAddr := M.ParseSocksaddr(address).Unwrap()
+	if bindAddr.IsIP() {
+		addr := badoption.Addr(bindAddr.Addr)
+		epOpts.Listen = &addr
+	}
+	if bindAddr.Port != 0 {
+		epOpts.ListenPort = bindAddr.Port
+	}
+	return epOpts
+}
+
+func (f *mieruListenerFactory) Listen(_ context.Context, _, address string) (net.Listener, error) {
+	l := listener.New(listener.Options{
+		Context: f.inbound.ctx,
+		Logger:  f.inbound.logger,
+		Listen:  f.endpointListenOptions(address),
+	})
+	tcpListener, err := l.ListenTCP()
+	if err != nil {
+		return nil, err
+	}
+	f.record(l, tcpListener.Addr())
+	return &mieruTCPListener{
+		Listener: tcpListener,
+		owner:    l,
+	}, nil
+}
+
+func (f *mieruListenerFactory) ListenPacket(_ context.Context, _, address string) (net.PacketConn, error) {
+	l := listener.New(listener.Options{
+		Context: f.inbound.ctx,
+		Logger:  f.inbound.logger,
+		Listen:  f.endpointListenOptions(address),
+	})
+	udpConn, err := l.ListenUDP()
+	if err != nil {
+		return nil, err
+	}
+	f.record(l, udpConn.LocalAddr())
+	return &mieruUDPListenerConn{
+		PacketConn: udpConn,
+		owner:      l,
+	}, nil
+}
+
+// mieruTCPListener wraps sing-box's native TCP listener so accepted mieru
+// underlay connections get Winsock optimization and 64 KiB buffered reads, and
+// closing the listener cleanly tears down the owning listener.Listener.
+type mieruTCPListener struct {
+	net.Listener
+	owner     *listener.Listener
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (l *mieruTCPListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return newMieruBufferedConn(winsock.WrapConn(conn)), nil
+}
+
+func (l *mieruTCPListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.closeErr = l.owner.Close()
+	})
+	return l.closeErr
+}
+
+type mieruUDPListenerConn struct {
+	net.PacketConn
+	owner     *listener.Listener
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *mieruUDPListenerConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.owner.Close()
+	})
+	return c.closeErr
+}
+
+func buildMieruServerConfig(options option.MieruInboundOptions) (*mierupb.ServerConfig, []mieruprotocol.UnderlayProperties, *mierutp.Config, time.Duration, time.Duration, error) {
 	if err := validateMieruInboundOptions(options); err != nil {
-		return nil, nil, fmt.Errorf("failed to validate mieru options: %w", err)
+		return nil, nil, nil, 0, 0, fmt.Errorf("failed to validate mieru options: %w", err)
 	}
 
 	var transportProtocol *mierupb.TransportProtocol
@@ -186,49 +398,93 @@ func buildMieruServerConfig(_ context.Context, options option.MieruInboundOption
 		transportProtocol = mierupb.TransportProtocol_UDP.Enum()
 	}
 
-	if options.ListenPort == 0 {
-		return nil, nil, E.New("listen_port must be set")
-	}
-	var listenIPAddress *string
-	if options.Listen != nil {
-		listenIPAddress = proto.String(netip.Addr(*options.Listen).String())
-	}
-	portBindings := []*mierupb.PortBinding{
-		{
+	listenAddr := options.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})).Unmap()
+	listenIPAddress := listenAddr.String()
+
+	var portBindings []*mierupb.PortBinding
+	if options.ListenPort != 0 {
+		portBindings = append(portBindings, &mierupb.PortBinding{
 			Port:     proto.Int32(int32(options.ListenPort)),
 			Protocol: transportProtocol,
-		},
+		})
+	}
+	for _, pr := range options.ListenPortRanges {
+		portBindings = append(portBindings, &mierupb.PortBinding{
+			PortRange: proto.String(pr),
+			Protocol:  transportProtocol,
+		})
 	}
 
 	var users []*mierupb.User
-	var userNames []string
 	for _, user := range options.Users {
-		users = append(users, &mierupb.User{
+		u := &mierupb.User{
 			Name:     proto.String(user.Name),
 			Password: proto.String(user.Password),
-		})
-		userNames = append(userNames, user.Name)
+		}
+		if err := appctlcommon.ValidateServerConfigSingleUser(u); err != nil {
+			return nil, nil, nil, 0, 0, err
+		}
+		users = append(users, u)
 	}
-	var trafficPattern *mierupb.TrafficPattern
-	trafficPattern, _ = mierutp.Decode(options.TrafficPattern)
+
+	var rawTrafficPattern *mierupb.TrafficPattern
+	if options.TrafficPattern != "" {
+		rawTrafficPattern, _ = mierutp.Decode(options.TrafficPattern)
+	}
+	trafficPattern, err := mierutp.NewConfig(rawTrafficPattern)
+	if err != nil {
+		return nil, nil, nil, 0, 0, fmt.Errorf("invalid traffic pattern: %w", err)
+	}
+
+	tcpIdleTimeout := time.Duration(options.TCPIdleTimeout)
 	var advancedSettings *mierupb.ServerAdvancedSettings
-	if options.UserHintIsMandatory {
-		advancedSettings = &mierupb.ServerAdvancedSettings{
-			UserHintIsMandatory: proto.Bool(true),
+	if options.UserHintIsMandatory || tcpIdleTimeout > 0 {
+		advancedSettings = &mierupb.ServerAdvancedSettings{}
+		if options.UserHintIsMandatory {
+			advancedSettings.UserHintIsMandatory = proto.Bool(true)
+		}
+		if tcpIdleTimeout > 0 {
+			advancedSettings.TcpIdleTimeout = proto.String(tcpIdleTimeout.String())
 		}
 	}
-	return &mieruserver.ServerConfig{
-		Config: &mierupb.ServerConfig{
-			ListenIPAddress:  listenIPAddress,
-			PortBindings:     portBindings,
-			Users:            users,
-			TrafficPattern:   trafficPattern,
-			AdvancedSettings: advancedSettings,
-		},
-	}, userNames, nil
+
+	mtu := mierupkgcommon.DefaultMTU
+	if options.MTU != 0 {
+		mtu = options.MTU
+	}
+
+	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIPAddress, portBindings, mtu)
+	if err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+
+	udpTimeout := time.Duration(options.UDPTimeout)
+	if udpTimeout == 0 {
+		udpTimeout = C.UDPTimeout
+	}
+
+	pbConfig := &mierupb.ServerConfig{
+		ListenIPAddress:  proto.String(listenIPAddress),
+		PortBindings:     portBindings,
+		Users:            users,
+		TrafficPattern:   rawTrafficPattern,
+		AdvancedSettings: advancedSettings,
+	}
+	if options.MTU != 0 {
+		pbConfig.Mtu = proto.Int32(int32(options.MTU))
+	}
+	return pbConfig, endpoints, trafficPattern, tcpIdleTimeout, udpTimeout, nil
 }
 
 func validateMieruInboundOptions(options option.MieruInboundOptions) error {
+	if options.ListenPort == 0 && len(options.ListenPortRanges) == 0 {
+		return E.New("either listen_port or listen_ports must be set")
+	}
+	for _, pr := range options.ListenPortRanges {
+		if err := validatePortRange(pr); err != nil {
+			return fmt.Errorf("invalid listen_ports format: %w", err)
+		}
+	}
 	if options.Transport != "TCP" && options.Transport != "UDP" {
 		return E.New("transport must be TCP or UDP")
 	}
@@ -242,6 +498,19 @@ func validateMieruInboundOptions(options option.MieruInboundOptions) error {
 		if user.Password == "" {
 			return E.New("password is empty")
 		}
+	}
+	if options.MTU != 0 && (options.MTU < 1280 || options.MTU > 1500) {
+		return fmt.Errorf("mtu %d is out of range [1280, 1500]", options.MTU)
+	}
+	if time.Duration(options.UDPTimeout) < 0 {
+		return E.New("udp_timeout must not be negative")
+	}
+	tcpIdleTimeout := time.Duration(options.TCPIdleTimeout)
+	if tcpIdleTimeout < 0 {
+		return E.New("tcp_idle_timeout must not be negative")
+	}
+	if tcpIdleTimeout > 0 && tcpIdleTimeout < time.Minute {
+		return E.New("tcp_idle_timeout must be at least 1m")
 	}
 	if options.TrafficPattern != "" {
 		trafficPattern, err := mierutp.Decode(options.TrafficPattern)

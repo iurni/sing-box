@@ -9,9 +9,11 @@ icon: material/new-box
   "type": "mieru",
   "tag": "mieru-in",
 
-  "listen": "127.0.0.1",
-  "listen_port": 1080,
+  ... // 监听字段
 
+  "listen_ports": [
+    "9000-9010"
+  ],
   "transport": "TCP",
   "users": [
     {
@@ -19,13 +21,25 @@ icon: material/new-box
       "password": "hjkl"
     }
   ],
-  "traffic_pattern": "GgQIARAK"
+  "mtu": 1400,
+  "traffic_pattern": "GgQIARAK",
+  "tcp_idle_timeout": "10m"
 }
 ```
 
-mieru 服务自行创建监听器，仅支持 `listen` 和 `listen_port`，不接受其他通用监听字段。
+### 监听字段
+
+参阅 [监听字段](/zh/configuration/shared/listen/)。
+
+必须填写 `listen_port` 和 `listen_ports` 中至少一项。
 
 ### 字段
+
+#### listen_ports
+
+服务端监听端口范围列表（例如 `"9000-9010"`）。
+
+必须填写 `listen_port` 和 `listen_ports` 中至少一项。
 
 #### transport
 
@@ -39,9 +53,17 @@ mieru 服务自行创建监听器，仅支持 `listen` 和 `listen_port`，不�
 
 一组 mieru 用户名和密码。
 
+#### mtu
+
+UDP 出向流量的 L2 负载最大传输单元，有效范围为 `1280`–`1500`。
+
 #### traffic_pattern
 
 一个 base64 字符串用于微调网络行为。
+
+#### tcp_idle_timeout
+
+当服务端 TCP 底层连接在双向均空闲达到该时长后自动关闭。最小值为 `1m`；留空表示禁用。
 
 #### user_hint_is_mandatory
 

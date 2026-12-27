@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -20,42 +21,68 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
-	mieruclient "github.com/enfein/mieru/v3/apis/client"
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
-	mierumodel "github.com/enfein/mieru/v3/apis/model"
+	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
 	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
+	"github.com/enfein/mieru/v3/pkg/appctl/appctlcommon"
 	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	mieruprotocol "github.com/enfein/mieru/v3/pkg/protocol"
 	"google.golang.org/protobuf/proto"
 )
 
-var _ adapter.Lifecycle = (*Outbound)(nil)
+var (
+	_ adapter.Lifecycle               = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+)
+
+type muxInstance struct {
+	mux     *mieruprotocol.Mux
+	streams int
+}
 
 type Outbound struct {
 	outbound.Adapter
-	dialer N.Dialer
-	logger log.ContextLogger
-	client mieruclient.Client
-	mu     sync.Mutex
+	dialer           N.Dialer
+	logger           log.ContextLogger
+	network          []string
+	multiplexEnabled bool
+	earlyHandshake   bool
+
+	profile     *mierupb.ClientProfile
+	mieruDialer *mieruDialer
+	resolver    mierucommon.DNSResolver
+	dnsConfig   *mierucommon.ClientDNSConfig
+
+	mu         sync.Mutex
+	closed     bool
+	closeIdle  bool
+	active     *muxInstance
+	teardownWG sync.WaitGroup
 }
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register(registry, C.TypeMieru, NewOutbound)
 }
 
-func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MieruOutboundOptions) (adapter.Outbound, error) {
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, M.IsDomainName(options.Server))
-	if err != nil {
-		return nil, err
-	}
+func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.MieruOutboundOptions) (adapter.Outbound, error) {
+	disableMieruLogging()
 
-	config, err := buildMieruClientConfig(options, mieruDialer{dialer: outboundDialer})
+	profile, err := buildMieruClientProfile(options)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build mieru client config: %w", err)
 	}
-	// Mieru's UDP underlay always resolves the server before invoking PacketDialer.
-	// Without an explicit resolver the client API uses NilDNSResolver, so domains
-	// fail. Use sing-box's configured DNS transport, never the system resolver.
-	if options.Transport == "UDP" && M.IsDomainName(options.Server) {
+	if err := appctlcommon.ValidateClientConfigSingleProfile(profile); err != nil {
+		return nil, fmt.Errorf("failed to validate mieru client profile: %w", err)
+	}
+
+	serverIsDomain := M.IsDomainName(options.Server)
+	var udpResolver *mieruResolver
+	if options.Transport == "UDP" && serverIsDomain {
+		// Mieru's PacketUnderlay resolves the server hostname before calling
+		// PacketDialer. Use sing-box's configured DNS router (never the system
+		// resolver) and remember all returned IPs for multi-IP failover.
 		queryOptions, err := dialer.NewDNSQueryOptions(ctx, options.DomainResolver, false)
 		if err != nil {
 			return nil, E.Cause(err, "mieru UDP server resolver")
@@ -70,18 +97,46 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if dnsRouter == nil {
 			return nil, E.New("missing DNS router for mieru UDP server")
 		}
-		config.Resolver = mieruResolver{router: dnsRouter, options: queryOptions}
+		udpResolver = newMieruResolver(dnsRouter, queryOptions)
 	}
-	c := mieruclient.NewClient()
-	if err := c.Store(config); err != nil {
-		return nil, fmt.Errorf("failed to store mieru client config: %w", err)
+
+	// For TCP, let sing-box's ResolveDialer handle Happy Eyeballs / serial DNS
+	// dialing (BypassDialerDNS passes the domain straight to mieruDialer).
+	// For UDP, mieruResolver resolves the domain and mieruDialer drives native
+	// ListenSerialNetworkPacket / multi-IP failover without double-wrapping.
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.Transport == "TCP" && serverIsDomain)
+	if err != nil {
+		return nil, err
+	}
+
+	multiplexEnabled := options.Multiplexing != "MULTIPLEXING_OFF"
+	earlyHandshake := options.HandshakeMode != "HANDSHAKE_STANDARD"
+	networkList := options.Network.Build()
+
+	md := &mieruDialer{
+		dialer:           outboundDialer,
+		multiplexEnabled: multiplexEnabled,
+		udpResolver:      udpResolver,
+	}
+
+	var resolver mierucommon.DNSResolver
+	if udpResolver != nil {
+		resolver = udpResolver
 	}
 
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeMieru, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		dialer:  outboundDialer,
-		logger:  logger,
-		client:  c,
+		Adapter:          outbound.NewAdapterWithDialerOptions(C.TypeMieru, tag, networkList, options.DialerOptions),
+		dialer:           outboundDialer,
+		logger:           logger,
+		network:          networkList,
+		multiplexEnabled: multiplexEnabled,
+		earlyHandshake:   earlyHandshake,
+		profile:          profile,
+		mieruDialer:      md,
+		resolver:         resolver,
+		dnsConfig: &mierucommon.ClientDNSConfig{
+			BypassDialerDNS: true,
+		},
 	}, nil
 }
 
@@ -89,14 +144,150 @@ func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if err := o.client.Start(); err != nil {
-		return fmt.Errorf("failed to start mieru client: %w", err)
+	if err := dialer.InitializeDetour(o.dialer); err != nil {
+		return err
 	}
 	scope.Add(o.Close)
-	o.logger.Info("mieru client is started")
 	return nil
+}
+
+func (o *Outbound) Close() error {
+	o.mu.Lock()
+	o.closed = true
+	active := o.active
+	o.active = nil
+	o.mu.Unlock()
+
+	var err error
+	if active != nil {
+		err = active.mux.Close()
+	}
+	o.teardownWG.Wait()
+	return err
+}
+
+func (o *Outbound) InterfaceUpdated(_ context.Context) {
+	o.mu.Lock()
+	active := o.active
+	o.active = nil
+	if active != nil {
+		o.teardownWG.Add(1)
+	}
+	o.mu.Unlock()
+
+	if active != nil {
+		go func() {
+			defer o.teardownWG.Done()
+			_ = active.mux.Close()
+		}()
+	}
+}
+
+func (o *Outbound) MultiplexEnabled() bool {
+	return o.multiplexEnabled
+}
+
+func (o *Outbound) SetKeepIdleConnections(keep bool) {
+	o.mu.Lock()
+	o.closeIdle = !keep
+	o.mu.Unlock()
+	if !keep {
+		o.CloseIdleConnections()
+	}
+}
+
+func (o *Outbound) CloseIdleConnections() {
+	o.mu.Lock()
+	if o.active == nil || o.active.streams > 0 {
+		o.mu.Unlock()
+		return
+	}
+	active := o.active
+	o.active = nil
+	o.teardownWG.Add(1)
+	o.mu.Unlock()
+
+	defer o.teardownWG.Done()
+	_ = active.mux.Close()
+}
+
+func (o *Outbound) hasActiveMux() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.active != nil
+}
+
+func (o *Outbound) acquireMux() (*muxInstance, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return nil, net.ErrClosed
+	}
+	if o.active == nil {
+		mux, err := appctlcommon.NewClientMuxFromProfile(o.profile, o.mieruDialer, o.mieruDialer, o.resolver, o.dnsConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to start mieru client mux: %w", err)
+		}
+		o.active = &muxInstance{mux: mux}
+	}
+	o.active.streams++
+	return o.active, nil
+}
+
+func (o *Outbound) releaseStream(inst *muxInstance, keepSession bool) {
+	var toClose *mieruprotocol.Mux
+	o.mu.Lock()
+	inst.streams--
+	if o.active == inst && o.closeIdle && !keepSession && inst.streams <= 0 {
+		toClose = inst.mux
+		o.active = nil
+		o.teardownWG.Add(1)
+	}
+	o.mu.Unlock()
+
+	if toClose != nil {
+		go func() {
+			defer o.teardownWG.Done()
+			_ = toClose.Close()
+		}()
+	}
+}
+
+func (o *Outbound) allowNetwork(network string) bool {
+	for _, n := range o.network {
+		if n == network {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Outbound) openSession(ctx context.Context, command byte, destination M.Socksaddr) (*mieruSessionConn, []byte, error) {
+	reqBytes, err := encodeSocks5Request(command, destination)
+	if err != nil {
+		return nil, nil, E.Cause(err, "failed to encode destination address")
+	}
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	inst, err := o.acquireMux()
+	if err != nil {
+		return nil, nil, err
+	}
+	rawConn, err := inst.mux.DialContext(ctx)
+	if err != nil {
+		o.releaseStream(inst, false)
+		return nil, nil, err
+	}
+	sessionConn := newMieruSessionConn(rawConn, func() {
+		o.releaseStream(inst, keepSession)
+	})
+	if !o.earlyHandshake {
+		if err := doStandardHandshake(ctx, sessionConn, reqBytes); err != nil {
+			_ = sessionConn.Close()
+			return nil, nil, err
+		}
+		return sessionConn, nil, nil
+	}
+	return sessionConn, reqBytes, nil
 }
 
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -105,60 +296,74 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	metadata.Destination = destination
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
+		if !o.allowNetwork(N.NetworkTCP) {
+			return nil, os.ErrInvalid
+		}
 		o.logger.InfoContext(ctx, "outbound connection to ", destination)
-		d, err := socksAddrToNetAddrSpec(destination, "tcp")
-		if err != nil {
-			return nil, E.Cause(err, "failed to convert destination address")
-		}
-		return o.client.DialContext(ctx, d)
-	case N.NetworkUDP:
-		o.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
-		d, err := socksAddrToNetAddrSpec(destination, "udp")
-		if err != nil {
-			return nil, E.Cause(err, "failed to convert destination address")
-		}
-		streamConn, err := o.client.DialContext(ctx, d)
+		sessionConn, earlyReq, err := o.openSession(ctx, mieruconstant.Socks5ConnectCmd, destination)
 		if err != nil {
 			return nil, err
 		}
-		return newMieruBoundPacketConn(streamConn, destination), nil
+		if earlyReq != nil {
+			return newMieruEarlyConn(sessionConn, earlyReq), nil
+		}
+		return sessionConn, nil
+	case N.NetworkUDP:
+		if !o.allowNetwork(N.NetworkUDP) {
+			return nil, os.ErrInvalid
+		}
+		o.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
+		sessionConn, earlyReq, err := o.openSession(ctx, mieruconstant.Socks5UDPAssociateCmd, destination)
+		if err != nil {
+			return nil, err
+		}
+		if earlyReq != nil {
+			return newMieruEarlyBoundPacketConn(sessionConn, earlyReq, destination), nil
+		}
+		return newMieruBoundPacketConn(sessionConn, destination), nil
 	default:
 		return nil, os.ErrInvalid
 	}
 }
 
 func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if !o.allowNetwork(N.NetworkUDP) {
+		return nil, os.ErrInvalid
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = o.Tag()
 	metadata.Destination = destination
 	o.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
-	d, err := socksAddrToNetAddrSpec(destination, "udp")
-	if err != nil {
-		return nil, E.Cause(err, "failed to convert destination address")
-	}
-	streamConn, err := o.client.DialContext(ctx, d)
+	sessionConn, earlyReq, err := o.openSession(ctx, mieruconstant.Socks5UDPAssociateCmd, destination)
 	if err != nil {
 		return nil, err
 	}
-	return newMieruPacketConn(streamConn), nil
-}
-
-func (o *Outbound) Close() error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.client.IsRunning() {
-		return o.client.Stop()
+	if earlyReq != nil {
+		return newMieruEarlyPacketConn(sessionConn, earlyReq), nil
 	}
-	return nil
+	return newMieruPacketConn(sessionConn), nil
 }
 
-// mieruResolver uses sing-box's DNS router for UDP server hostnames.
+// mieruResolver uses sing-box's DNS router for UDP server hostnames and caches
+// the full resolved address list so mieruDialer.ListenPacket can fail over
+// across all returned IPs even though mieru's ResolveUDPAddr only selects ips[0].
 type mieruResolver struct {
 	router  adapter.DNSRouter
 	options adapter.DNSQueryOptions
+
+	mu             sync.Mutex
+	candidatesByIP map[netip.Addr][]netip.Addr
 }
 
-func (r mieruResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+func newMieruResolver(router adapter.DNSRouter, options adapter.DNSQueryOptions) *mieruResolver {
+	return &mieruResolver{
+		router:         router,
+		options:        options,
+		candidatesByIP: make(map[netip.Addr][]netip.Addr),
+	}
+}
+
+func (r *mieruResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
 	options := r.options
 	switch network {
 	case "ip4":
@@ -173,19 +378,57 @@ func (r mieruResolver) LookupIP(ctx context.Context, network, host string) ([]ne
 	if err != nil {
 		return nil, err
 	}
+	if len(addresses) == 0 {
+		return nil, nil
+	}
+	unmapped := make([]netip.Addr, 0, len(addresses))
 	result := make([]net.IP, 0, len(addresses))
 	for _, address := range addresses {
-		result = append(result, net.IP(address.AsSlice()))
+		addr := address.Unmap()
+		if !addr.IsValid() {
+			continue
+		}
+		unmapped = append(unmapped, addr)
+		result = append(result, net.IP(addr.AsSlice()))
+	}
+	if len(unmapped) > 0 {
+		r.mu.Lock()
+		if len(r.candidatesByIP) > 64 {
+			clear(r.candidatesByIP)
+		}
+		r.candidatesByIP[unmapped[0]] = unmapped
+		r.mu.Unlock()
 	}
 	return result, nil
 }
 
-// mieruDialer is an adapter to mieru dialer interface.
-type mieruDialer struct {
-	dialer N.Dialer
+func (r *mieruResolver) candidatesFor(addr netip.Addr) []netip.Addr {
+	if r == nil || !addr.IsValid() {
+		return nil
+	}
+	addr = addr.Unmap()
+	r.mu.Lock()
+	candidates := r.candidatesByIP[addr]
+	r.mu.Unlock()
+	if len(candidates) == 0 {
+		return nil
+	}
+	return candidates
 }
 
-func (md mieruDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+// mieruDialer adapts sing-box's N.Dialer to mieru's Dialer and PacketDialer
+// interfaces, preserving multiplex session context isolation, TCP read
+// buffering, and multi-IP UDP failover with native ListenSerialNetworkPacket.
+type mieruDialer struct {
+	dialer           N.Dialer
+	multiplexEnabled bool
+	udpResolver      *mieruResolver
+}
+
+func (md *mieruDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if md.multiplexEnabled {
+		ctx = adapter.ContextForMultiplexSession(ctx)
+	}
 	addr := M.ParseSocksaddr(address)
 	conn, err := md.dialer.DialContext(ctx, network, addr)
 	if err != nil {
@@ -197,9 +440,41 @@ func (md mieruDialer) DialContext(ctx context.Context, network, address string) 
 	return conn, nil
 }
 
-func (md mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr string) (net.PacketConn, error) {
-	addr := M.ParseSocksaddr(raddr)
-	return md.dialer.ListenPacket(ctx, addr)
+func (md *mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr string) (net.PacketConn, error) {
+	if md.multiplexEnabled {
+		ctx = adapter.ContextForMultiplexSession(ctx)
+	}
+	expected := M.ParseSocksaddr(raddr).Unwrap()
+	if !expected.IsIP() {
+		return md.dialer.ListenPacket(ctx, expected)
+	}
+
+	candidates := md.udpResolver.candidatesFor(expected.Addr)
+	if len(candidates) == 0 {
+		candidates = []netip.Addr{expected.Addr}
+	}
+
+	if parallelDialer, isParallel := md.dialer.(dialer.ParallelNetworkDialer); isParallel {
+		conn, chosenAddr, err := parallelDialer.ListenSerialNetworkPacket(ctx, expected, candidates, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !chosenAddr.IsValid() {
+			chosenAddr = expected.Addr
+		}
+		return newMieruUDPClientPacketConn(conn, expected.AddrPort(), netip.AddrPortFrom(chosenAddr.Unmap(), expected.Port)), nil
+	}
+
+	var errs []error
+	for _, candidate := range candidates {
+		target := M.SocksaddrFrom(candidate, expected.Port)
+		conn, err := md.dialer.ListenPacket(ctx, target)
+		if err == nil {
+			return newMieruUDPClientPacketConn(conn, expected.AddrPort(), target.AddrPort()), nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, E.Errors(errs...)
 }
 
 var (
@@ -207,17 +482,7 @@ var (
 	_ mierucommon.PacketDialer = (*mieruDialer)(nil)
 )
 
-// socksAddrToNetAddrSpec converts a Socksaddr object to NetAddrSpec, and overrides the network.
-func socksAddrToNetAddrSpec(sa M.Socksaddr, network string) (mierumodel.NetAddrSpec, error) {
-	var nas mierumodel.NetAddrSpec
-	if err := nas.From(sa); err != nil {
-		return nas, err
-	}
-	nas.Net = network
-	return nas, nil
-}
-
-func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDialer) (*mieruclient.ClientConfig, error) {
+func buildMieruClientProfile(options option.MieruOutboundOptions) (*mierupb.ClientProfile, error) {
 	if err := validateMieruOptions(options); err != nil {
 		return nil, fmt.Errorf("failed to validate mieru options: %w", err)
 	}
@@ -247,31 +512,30 @@ func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDia
 	} else {
 		server.IpAddress = proto.String(options.Server)
 	}
-	config := &mieruclient.ClientConfig{
-		Profile: &mierupb.ClientProfile{
-			ProfileName: proto.String("sing-box"),
-			User: &mierupb.User{
-				Name:     proto.String(options.UserName),
-				Password: proto.String(options.Password),
-			},
-			Servers: []*mierupb.ServerEndpoint{server},
+	profile := &mierupb.ClientProfile{
+		ProfileName: proto.String("sing-box"),
+		User: &mierupb.User{
+			Name:     proto.String(options.UserName),
+			Password: proto.String(options.Password),
 		},
-		Dialer:       dialer,
-		PacketDialer: dialer,
-		DNSConfig: &mierucommon.ClientDNSConfig{
-			BypassDialerDNS: true,
-		},
+		Servers: []*mierupb.ServerEndpoint{server},
+	}
+	if options.MTU != 0 {
+		profile.Mtu = proto.Int32(int32(options.MTU))
 	}
 	if multiplexing, ok := mierupb.MultiplexingLevel_value[options.Multiplexing]; ok {
-		config.Profile.Multiplexing = &mierupb.MultiplexingConfig{
+		profile.Multiplexing = &mierupb.MultiplexingConfig{
 			Level: mierupb.MultiplexingLevel(multiplexing).Enum(),
 		}
 	}
+	if handshakeMode, ok := mierupb.HandshakeMode_value[options.HandshakeMode]; ok {
+		profile.HandshakeMode = mierupb.HandshakeMode(handshakeMode).Enum()
+	}
 	if options.TrafficPattern != "" {
 		trafficPattern, _ := mierutp.Decode(options.TrafficPattern)
-		config.Profile.TrafficPattern = trafficPattern
+		profile.TrafficPattern = trafficPattern
 	}
-	return config, nil
+	return profile, nil
 }
 
 func validateMieruOptions(options option.MieruOutboundOptions) error {
@@ -282,18 +546,8 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 		return fmt.Errorf("either server_port or server_ports must be set")
 	}
 	for _, pr := range options.ServerPortRanges {
-		begin, end, err := beginAndEndPortFromPortRange(pr)
-		if err != nil {
-			return fmt.Errorf("invalid server_ports format")
-		}
-		if begin < 1 || begin > 65535 {
-			return fmt.Errorf("begin port must be between 1 and 65535")
-		}
-		if end < 1 || end > 65535 {
-			return fmt.Errorf("end port must be between 1 and 65535")
-		}
-		if begin > end {
-			return fmt.Errorf("begin port must be less than or equal to end port")
+		if err := validatePortRange(pr); err != nil {
+			return fmt.Errorf("invalid server_ports format: %w", err)
 		}
 	}
 	if options.Transport != "TCP" && options.Transport != "UDP" {
@@ -310,6 +564,14 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 			return fmt.Errorf("invalid multiplexing level: %s", options.Multiplexing)
 		}
 	}
+	if options.HandshakeMode != "" {
+		if _, ok := mierupb.HandshakeMode_value[options.HandshakeMode]; !ok {
+			return fmt.Errorf("invalid handshake mode: %s", options.HandshakeMode)
+		}
+	}
+	if options.MTU != 0 && (options.MTU < 1280 || options.MTU > 1500) {
+		return fmt.Errorf("mtu %d is out of range [1280, 1500]", options.MTU)
+	}
 	if options.TrafficPattern != "" {
 		trafficPattern, err := mierutp.Decode(options.TrafficPattern)
 		if err != nil {
@@ -318,6 +580,23 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 		if err := mierutp.Validate(trafficPattern); err != nil {
 			return fmt.Errorf("invalid traffic pattern %q: %w", options.TrafficPattern, err)
 		}
+	}
+	return nil
+}
+
+func validatePortRange(portRange string) error {
+	begin, end, err := beginAndEndPortFromPortRange(portRange)
+	if err != nil {
+		return err
+	}
+	if begin < 1 || begin > 65535 {
+		return fmt.Errorf("begin port must be between 1 and 65535")
+	}
+	if end < 1 || end > 65535 {
+		return fmt.Errorf("end port must be between 1 and 65535")
+	}
+	if begin > end {
+		return fmt.Errorf("begin port must be less than or equal to end port")
 	}
 	return nil
 }

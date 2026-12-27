@@ -9,9 +9,11 @@ icon: material/new-box
   "type": "mieru",
   "tag": "mieru-in",
 
-  "listen": "127.0.0.1",
-  "listen_port": 1080,
+  ... // Listen Fields
 
+  "listen_ports": [
+    "9000-9010"
+  ],
   "transport": "TCP",
   "users": [
     {
@@ -19,13 +21,25 @@ icon: material/new-box
       "password": "hjkl"
     }
   ],
-  "traffic_pattern": "GgQIARAK"
+  "mtu": 1400,
+  "traffic_pattern": "GgQIARAK",
+  "tcp_idle_timeout": "10m"
 }
 ```
 
-The mieru server owns its listener; only `listen` and `listen_port` are supported. Other common listen fields are not accepted.
+### Listen Fields
+
+See [Listen Fields](/configuration/shared/listen/) for details.
+
+Must set at least one field between `listen_port` and `listen_ports`.
 
 ### Fields
+
+#### listen_ports
+
+Server listening port range list (for example `"9000-9010"`).
+
+Must set at least one field between `listen_port` and `listen_ports`.
 
 #### transport
 
@@ -39,9 +53,17 @@ Transmission protocol. Allowed values are `TCP` and `UDP`.
 
 A list of mieru user name and password.
 
+#### mtu
+
+Maximum transmission unit of L2 payload for UDP egress traffic. Valid range is `1280`–`1500`.
+
 #### traffic_pattern
 
 A base64 string to fine tune network behavior.
+
+#### tcp_idle_timeout
+
+Close a server TCP underlay when it has been idle in both directions for this duration. Minimum value is `1m`; leave empty to disable.
 
 #### user_hint_is_mandatory
 
