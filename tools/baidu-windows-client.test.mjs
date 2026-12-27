@@ -23,6 +23,15 @@ test('pinned SFW preparation isolates service, storage, IPC, updates, and produc
   assert(after('experimental/boxdd/main.go').includes('const serviceName = "sing-box-baidu-daemon"'));
   assert(after('experimental/boxdd/server_windows.go').includes('Administrators\\sing-box-baidu`'));
   assert(after('clients/desktop/src/main/daemon.ts').includes('Administrators\\\\sing-box-baidu"'));
+  assert(after('clients/desktop/src/main/database.ts').includes('CREATE TABLE IF NOT EXISTS profile_age_keys'));
+  assert(after('clients/desktop/src/shared/ipc.ts').includes('ageSecretKey?: string;'));
+  assert(after('clients/desktop/src/main/profiles.ts').includes('spawn(daemonBinaryPath(), ["decrypt-age"]'));
+  assert(after('clients/desktop/src/main/profiles.ts').includes('requestUrl.hash = "";'));
+  assert(after('clients/desktop/src/main/profiles.ts').includes('DELETE FROM profile_age_keys WHERE profile_id = ?'));
+  assert(after('clients/desktop/dashboard/src/app/desktop.ts').includes('ageSecretKey?: string;'));
+  assert(after('clients/desktop/dashboard/src/app/translations.ts').includes('"Age Secret Key": { "zh-Hans": "Age 私钥"'));
+  assert.equal((after('clients/desktop/dashboard/src/views/ProfileViews.tsx').match(/<Field label=\{t\("Age Secret Key"\)\}>/g) || []).length, 2);
+  assert.equal((after('clients/desktop/dashboard/src/views/ProfileViews.tsx').match(/<SecretInput/g) || []).length, 2);
   assert(after('experimental/boxdd/peer_windows.go').includes('sing-box Baidu.exe'));
   assert(after('experimental/boxdd/peer_windows.go').includes('authenticodeSigner'));
   assert(after('clients/desktop/src/main/worker.ts').includes('sing-box-baidu-worker.'));
@@ -211,7 +220,10 @@ test('source scope accepts declared overlays and ignored build files but rejects
     writeFileSync(generatedPath, 'tampered icons\n');
     assert.throws(() => validateChangedSourceScope(fixture, state), /output changed after generation/);
     writeFileSync(generatedPath, generatedContent);
-    writeFileSync(join(dashboard, 'other.ts'), 'unrelated tracked edit\n');
+    writeFileSync(join(dashboard, 'other.ts'), 'declared dashboard overlay\n');
+    state.patches.push({ file: 'clients/desktop/dashboard/other.ts' });
+    assert.doesNotThrow(() => validateChangedSourceScope(fixture, state));
+    state.patches.pop();
     assert.throws(() => validateChangedSourceScope(fixture, state), /Dashboard tracked changes/);
     writeFileSync(join(dashboard, 'other.ts'), 'original\n');
     writeFileSync(join(vendor, 'colors.json'), '{"tampered":true}\n');

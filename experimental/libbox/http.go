@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -51,6 +52,7 @@ type HTTPRequest interface {
 	SetContentString(content string)
 	RandomUserAgent()
 	SetUserAgent(userAgent string)
+	SetAgeSecretKey(secretKey string)
 	Execute() (HTTPResponse, error)
 }
 
@@ -180,7 +182,8 @@ func (c *httpClient) Close() {
 
 type httpRequest struct {
 	*httpClient
-	request http.Request
+	request      http.Request
+	ageSecretKey string
 }
 
 func (r *httpRequest) SetURL(link string) (err error) {
@@ -212,6 +215,10 @@ func (r *httpRequest) SetUserAgent(userAgent string) {
 	r.request.Header.Set("User-Agent", userAgent)
 }
 
+func (r *httpRequest) SetAgeSecretKey(secretKey string) {
+	r.ageSecretKey = secretKey
+}
+
 func (r *httpRequest) SetContent(content []byte) {
 	r.request.Body = io.NopCloser(bytes.NewReader(content))
 	r.request.ContentLength = int64(len(content))
@@ -230,11 +237,13 @@ func (r *httpRequest) Execute() (HTTPResponse, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, errors.New(httpResp.errorString())
 	}
+	httpResp.ageSecretKey = r.ageSecretKey
 	return httpResp, nil
 }
 
 type httpResponse struct {
 	*http.Response
+	ageSecretKey string
 
 	getContentOnce sync.Once
 	content        []byte
@@ -253,6 +262,12 @@ func (h *httpResponse) GetContent() (*StringBox, error) {
 	h.getContentOnce.Do(func() {
 		defer h.Body.Close()
 		h.content, h.contentError = io.ReadAll(h.Body)
+		if h.contentError != nil {
+			return
+		}
+		if h.StatusCode == http.StatusOK && (strings.TrimSpace(h.ageSecretKey) != "" || IsAgeEncrypted(h.content)) {
+			h.content, h.contentError = DecryptAge(h.content, h.ageSecretKey)
+		}
 	})
 	if h.contentError != nil {
 		return nil, h.contentError

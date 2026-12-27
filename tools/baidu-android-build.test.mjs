@@ -1,10 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { overlayGradle, overlayHookStatusClient, overlayHookErrorClient, readAndroidRequirements, validateGoToolchain, validateBadging, validateNativeCore, validateSignature, androidUpdateChecker, APP_ID } from './baidu-android-build.mjs';
+import {
+  overlayGradle,
+  overlayHookStatusClient,
+  overlayHookErrorClient,
+  profileAgeKeysSource,
+  overlayHTTPClient,
+  overlayProfileManager,
+  overlayUpdateProfileWork,
+  overlayDashboardViewModel,
+  overlayNewProfileViewModel,
+  overlayNewProfileScreen,
+  overlayEditProfileViewModel,
+  overlayEditProfileScreen,
+  overlayAgeStrings,
+  readAndroidRequirements,
+  validateGoToolchain,
+  validateBadging,
+  validateNativeCore,
+  validateSignature,
+  androidUpdateChecker,
+  APP_ID,
+} from './baidu-android-build.mjs';
 
 test('SDK requirements provide an integer platform for gomobile alongside the GUI compile SDK', () => {
   const client = mkdtempSync(join(tmpdir(), 'baidu-android-sdk-fixture-'));
@@ -195,4 +216,91 @@ test('Actual Google SDK 37 output for the official public SFA APK parses its sig
   const sdk37V3 = `${actual}\nV3.0 Signer: (minSdkVersion=28, maxSdkVersion=2147483647) certificate SHA-256 digest: ${officialFingerprint}`;
   assert.equal(validateSignature(sdk37V3, officialFingerprint), officialFingerprint);
   assert.throws(() => validateSignature(sdk37V3.replace('V3.0 Signer', 'Unknown Signer'), officialFingerprint));
+});
+
+test('Android Age secret key storage helper and string overlays are valid and drift-checked', () => {
+  const helper = profileAgeKeysSource();
+  assert.match(helper, /package io\.nekohasekai\.sfa\.database/);
+  assert.match(helper, /Settings\.dataStore\.getString\("\$KEY_PREFIX\$profileId"\)/);
+  assert.match(helper, /Settings\.dataStore\.flush\(\)/);
+  const sampleStrings = '<resources>\n    <string name="profile_auto_update">Auto Update</string>\n</resources>\n';
+  for (const [locale, expected] of [
+    ['values', 'Age Secret Key'],
+    ['values-zh-rCN', 'Age 私钥'],
+    ['values-zh-rTW', 'Age 私鑰'],
+    ['values-fa', 'کلید خصوصی Age'],
+    ['values-ru-rRU', 'Секретный ключ Age'],
+  ]) {
+    const patched = overlayAgeStrings(sampleStrings, locale);
+    assert.ok(patched.includes(`<string name="profile_age_secret_key">${expected}</string>`));
+    assert.ok(patched.includes('<string name="profile_age_secret_key_hint">'));
+    assert.throws(() => overlayAgeStrings('<resources></resources>', locale), /changed; update the build overlay/);
+  }
+  assert.equal(overlayAgeStrings(sampleStrings, 'values-v26'), sampleStrings);
+});
+
+test('Android Age secret key UI and fetch overlays apply cleanly to pinned client sources', t => {
+  const root = resolve(import.meta.dirname, '..');
+  const candidate = [
+    join(root, 'clients/android'),
+    join(root, 'dist/baidu-android-work/client'),
+  ].find(dir => existsSync(join(dir, 'app/src/main/java/io/nekohasekai/sfa/utils/HTTPClient.kt')));
+  if (!candidate) {
+    t.skip('Pinned Android client checkout not present; CI runs this after requirements checkout');
+    return;
+  }
+  const check = (relativePath, overlay, expectedSnippets) => {
+    const original = readFileSync(join(candidate, relativePath), 'utf8');
+    const patched = overlay(original);
+    for (const snippet of expectedSnippets) {
+      assert.ok(patched.includes(snippet), `${relativePath} missing expected snippet: ${snippet}`);
+    }
+    assert.throws(() => overlay(patched), /changed; update the build overlay/);
+  };
+  check('app/src/main/java/io/nekohasekai/sfa/utils/HTTPClient.kt', overlayHTTPClient, [
+    'fun getString(url: String, ageSecretKey: String = ""): String',
+    'request.setAgeSecretKey(ageSecretKey)',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/database/ProfileManager.kt', overlayProfileManager, [
+    'ProfileAgeKeys.remove(profile.id)',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/bg/UpdateProfileWork.kt', overlayUpdateProfileWork, [
+    'import io.nekohasekai.sfa.database.ProfileAgeKeys',
+    'it.getString(profile.typed.remoteURL, ProfileAgeKeys.get(profile.id))',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/compose/screen/dashboard/DashboardViewModel.kt', overlayDashboardViewModel, [
+    'import io.nekohasekai.sfa.database.ProfileAgeKeys',
+    'it.getString(profile.typed.remoteURL, ProfileAgeKeys.get(profile.id))',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileViewModel.kt', overlayNewProfileViewModel, [
+    'val ageSecretKey: String = ""',
+    'fun updateAgeSecretKey(secretKey: String)',
+    'it.getString(state.remoteUrl, state.ageSecretKey)',
+    'ProfileAgeKeys.set(profile.id, state.ageSecretKey)',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileScreen.kt', overlayNewProfileScreen, [
+    'R.string.profile_age_secret_key',
+    'viewModel::updateAgeSecretKey',
+    'PasswordVisualTransformation()',
+    'Icons.Default.VisibilityOff',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/compose/screen/profile/EditProfileViewModel.kt', overlayEditProfileViewModel, [
+    'val originalAgeSecretKey: String = ""',
+    'val ageSecretKey = ProfileAgeKeys.get(profile.id)',
+    'fun updateAgeSecretKey(secretKey: String)',
+    'ProfileAgeKeys.set(profile.id, normalizedAgeSecretKey)',
+    'it.getString(state.remoteUrl.trim().ifEmpty { profile.typed.remoteURL }, state.ageSecretKey)',
+  ]);
+  check('app/src/main/java/io/nekohasekai/sfa/compose/screen/profile/EditProfileScreen.kt', overlayEditProfileScreen, [
+    'R.string.profile_age_secret_key',
+    'viewModel::updateAgeSecretKey',
+    'PasswordVisualTransformation()',
+    'Icons.Default.VisibilityOff',
+  ]);
+  for (const locale of ['values', 'values-zh-rCN', 'values-zh-rTW', 'values-fa', 'values-ru-rRU']) {
+    const raw = readFileSync(join(candidate, 'app/src/main/res', locale, 'strings.xml'), 'utf8');
+    const patched = overlayAgeStrings(raw, locale);
+    assert.ok(patched.includes('name="profile_age_secret_key"'));
+    assert.ok(patched.includes('name="profile_age_secret_key_hint"'));
+  }
 });

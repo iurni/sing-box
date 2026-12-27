@@ -185,6 +185,457 @@ ${block.split('\n').map(line => `    ${line}`).join('\n')}
         }`, 'optional hook error IPC');
 }
 
+export function profileAgeKeysSource() {
+  return `package io.nekohasekai.sfa.database
+
+object ProfileAgeKeys {
+    private const val KEY_PREFIX = "baidu_profile_age_secret_key_"
+
+    fun get(profileId: Long): String =
+        if (profileId > 0L) Settings.dataStore.getString("$KEY_PREFIX$profileId") ?: "" else ""
+
+    suspend fun set(profileId: Long, secretKey: String) {
+        if (profileId <= 0L) return
+        val trimmed = secretKey.trim()
+        val key = "$KEY_PREFIX$profileId"
+        if (trimmed.isEmpty()) {
+            Settings.dataStore.remove(key)
+        } else {
+            Settings.dataStore.putString(key, trimmed)
+        }
+        Settings.dataStore.flush()
+    }
+
+    suspend fun remove(profileId: Long) {
+        if (profileId <= 0L) return
+        Settings.dataStore.remove("$KEY_PREFIX$profileId")
+        Settings.dataStore.flush()
+    }
+}
+`;
+}
+
+export function overlayHTTPClient(text) {
+  text = text.replaceAll('\r\n', '\n');
+  return replaceOnce(text, `    fun getString(url: String): String {
+        val request = client.newRequest()
+        request.setUserAgent(userAgent)
+        request.setURL(url)
+        val response = request.execute()
+        return response.content.unwrap
+    }`, `    fun getString(url: String, ageSecretKey: String = ""): String {
+        val request = client.newRequest()
+        request.setUserAgent(userAgent)
+        request.setURL(url)
+        if (ageSecretKey.isNotBlank()) {
+            request.setAgeSecretKey(ageSecretKey)
+        }
+        val response = request.execute()
+        return response.content.unwrap
+    }`, 'HTTPClient getString');
+}
+
+export function overlayProfileManager(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, `    suspend fun delete(profile: Profile): Int {
+        try {
+            return instance.profileDao().delete(profile)
+        } finally {
+            onProfilesChanged()
+        }
+    }`, `    suspend fun delete(profile: Profile): Int {
+        try {
+            return instance.profileDao().delete(profile)
+        } finally {
+            ProfileAgeKeys.remove(profile.id)
+            onProfilesChanged()
+        }
+    }`, 'ProfileManager single delete');
+  text = replaceOnce(text, `    suspend fun delete(profiles: List<Profile>): Int {
+        try {
+            return instance.profileDao().delete(profiles)
+        } finally {
+            onProfilesChanged()
+        }
+    }`, `    suspend fun delete(profiles: List<Profile>): Int {
+        try {
+            return instance.profileDao().delete(profiles)
+        } finally {
+            for (profile in profiles) {
+                ProfileAgeKeys.remove(profile.id)
+            }
+            onProfilesChanged()
+        }
+    }`, 'ProfileManager batch delete');
+  return text;
+}
+
+export function overlayUpdateProfileWork(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, 'import io.nekohasekai.sfa.database.ProfileManager\n',
+    'import io.nekohasekai.sfa.database.ProfileAgeKeys\nimport io.nekohasekai.sfa.database.ProfileManager\n',
+    'UpdateProfileWork imports');
+  return replaceOnce(text,
+    'val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }',
+    'val content = HTTPClient().use { it.getString(profile.typed.remoteURL, ProfileAgeKeys.get(profile.id)) }',
+    'UpdateProfileWork fetch');
+}
+
+export function overlayDashboardViewModel(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, 'import io.nekohasekai.sfa.database.ProfileManager\n',
+    'import io.nekohasekai.sfa.database.ProfileAgeKeys\nimport io.nekohasekai.sfa.database.ProfileManager\n',
+    'DashboardViewModel imports');
+  return replaceOnce(text,
+    'val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }',
+    'val content = HTTPClient().use { it.getString(profile.typed.remoteURL, ProfileAgeKeys.get(profile.id)) }',
+    'DashboardViewModel remote update');
+}
+
+export function overlayNewProfileViewModel(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, 'import io.nekohasekai.sfa.database.ProfileManager\n',
+    'import io.nekohasekai.sfa.database.ProfileAgeKeys\nimport io.nekohasekai.sfa.database.ProfileManager\n',
+    'NewProfileViewModel imports');
+  text = replaceOnce(text, `    // Remote profile fields
+    val remoteUrl: String = "",
+    val autoUpdate: Boolean = true,`, `    // Remote profile fields
+    val remoteUrl: String = "",
+    val ageSecretKey: String = "",
+    val autoUpdate: Boolean = true,`, 'NewProfileUiState ageSecretKey');
+  text = replaceOnce(text, `    fun updateRemoteUrl(url: String) {
+        _uiState.update {
+            it.copy(
+                remoteUrl = url,
+                remoteUrlError = if (url.isNotBlank()) null else it.remoteUrlError,
+            )
+        }
+    }`, `    fun updateRemoteUrl(url: String) {
+        _uiState.update {
+            it.copy(
+                remoteUrl = url,
+                remoteUrlError = if (url.isNotBlank()) null else it.remoteUrlError,
+            )
+        }
+    }
+
+    fun updateAgeSecretKey(secretKey: String) {
+        _uiState.update { it.copy(ageSecretKey = secretKey) }
+    }`, 'NewProfileViewModel updateAgeSecretKey');
+  text = replaceOnce(text, `        // Fetch initial config - this MUST succeed for remote profiles
+        val content = HTTPClient().use { it.getString(state.remoteUrl) }
+        Libbox.checkConfig(content)
+        val configContent = content
+
+        configFile.writeText(configContent)
+
+        // Create profile in database and select it
+        ProfileManager.create(profile, andSelect = true)`, `        // Fetch initial config - this MUST succeed for remote profiles
+        val content = HTTPClient().use { it.getString(state.remoteUrl, state.ageSecretKey) }
+        Libbox.checkConfig(content)
+        val configContent = content
+
+        configFile.writeText(configContent)
+
+        // Create profile in database and select it
+        ProfileManager.create(profile, andSelect = true)
+        ProfileAgeKeys.set(profile.id, state.ageSecretKey)`, 'NewProfileViewModel createRemoteProfile');
+  return text;
+}
+
+export function overlayNewProfileScreen(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, 'import androidx.compose.material.icons.filled.Save\n',
+    'import androidx.compose.material.icons.filled.Save\nimport androidx.compose.material.icons.filled.Visibility\nimport androidx.compose.material.icons.filled.VisibilityOff\n',
+    'NewProfileScreen icon imports');
+  text = replaceOnce(text, 'import androidx.compose.ui.text.input.KeyboardType\n',
+    'import androidx.compose.ui.text.input.KeyboardType\nimport androidx.compose.ui.text.input.PasswordVisualTransformation\nimport androidx.compose.ui.text.input.VisualTransformation\n',
+    'NewProfileScreen visual transformation imports');
+  text = replaceOnce(text, `    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current`, `    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var ageSecretKeyVisible by remember { mutableStateOf(false) }`, 'NewProfileScreen ageSecretKeyVisible state');
+  return replaceOnce(text, `                        OutlinedTextField(
+                            value = uiState.remoteUrl,
+                            onValueChange = viewModel::updateRemoteUrl,
+                            label = { Text(stringResource(R.string.profile_url)) },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            isError = uiState.remoteUrlError != null,
+                            supportingText = {
+                                uiState.remoteUrlError?.let { error ->
+                                    Text(
+                                        text = error,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            },
+                        )
+
+                        HorizontalDivider()`, `                        OutlinedTextField(
+                            value = uiState.remoteUrl,
+                            onValueChange = viewModel::updateRemoteUrl,
+                            label = { Text(stringResource(R.string.profile_url)) },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            isError = uiState.remoteUrlError != null,
+                            supportingText = {
+                                uiState.remoteUrlError?.let { error ->
+                                    Text(
+                                        text = error,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            },
+                        )
+
+                        OutlinedTextField(
+                            value = uiState.ageSecretKey,
+                            onValueChange = viewModel::updateAgeSecretKey,
+                            label = { Text(stringResource(R.string.profile_age_secret_key)) },
+                            placeholder = { Text(stringResource(R.string.profile_age_secret_key_hint)) },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            visualTransformation =
+                            if (ageSecretKeyVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { ageSecretKeyVisible = !ageSecretKeyVisible }) {
+                                    Icon(
+                                        imageVector =
+                                        if (ageSecretKeyVisible) {
+                                            Icons.Default.VisibilityOff
+                                        } else {
+                                            Icons.Default.Visibility
+                                        },
+                                        contentDescription = null,
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        )
+
+                        HorizontalDivider()`, 'NewProfileScreen ageSecretKey field');
+}
+
+export function overlayEditProfileViewModel(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, 'import io.nekohasekai.sfa.database.ProfileManager\n',
+    'import io.nekohasekai.sfa.database.ProfileAgeKeys\nimport io.nekohasekai.sfa.database.ProfileManager\n',
+    'EditProfileViewModel imports');
+  text = replaceOnce(text, `    val remoteUrl: String = "",
+    val autoUpdate: Boolean = false,
+    val autoUpdateInterval: Int = 60,
+    val lastUpdated: Date? = null,
+    // Original values for change detection
+    val originalName: String = "",
+    val originalIcon: String? = null,
+    val originalRemoteUrl: String = "",`, `    val remoteUrl: String = "",
+    val ageSecretKey: String = "",
+    val autoUpdate: Boolean = false,
+    val autoUpdateInterval: Int = 60,
+    val lastUpdated: Date? = null,
+    // Original values for change detection
+    val originalName: String = "",
+    val originalIcon: String? = null,
+    val originalRemoteUrl: String = "",
+    val originalAgeSecretKey: String = "",`, 'EditProfileUiState ageSecretKey');
+  text = replaceOnce(text, `                val typedProfile = profile.typed
+                _uiState.update {
+                    it.copy(
+                        profile = profile,
+                        name = profile.name,
+                        originalName = profile.name,
+                        icon = profile.icon,
+                        originalIcon = profile.icon,
+                        profileType = typedProfile.type,
+                        remoteUrl = typedProfile.remoteURL,
+                        originalRemoteUrl = typedProfile.remoteURL,`, `                val typedProfile = profile.typed
+                val ageSecretKey = ProfileAgeKeys.get(profile.id)
+                _uiState.update {
+                    it.copy(
+                        profile = profile,
+                        name = profile.name,
+                        originalName = profile.name,
+                        icon = profile.icon,
+                        originalIcon = profile.icon,
+                        profileType = typedProfile.type,
+                        remoteUrl = typedProfile.remoteURL,
+                        originalRemoteUrl = typedProfile.remoteURL,
+                        ageSecretKey = ageSecretKey,
+                        originalAgeSecretKey = ageSecretKey,`, 'EditProfileViewModel loadProfile');
+  text = replaceOnce(text, `    fun updateRemoteUrl(url: String) {
+        _uiState.update { state ->
+            state.copy(
+                remoteUrl = url,
+                hasChanges =
+                checkHasChanges(
+                    state.copy(remoteUrl = url),
+                ),
+            )
+        }
+    }`, `    fun updateRemoteUrl(url: String) {
+        _uiState.update { state ->
+            state.copy(
+                remoteUrl = url,
+                hasChanges =
+                checkHasChanges(
+                    state.copy(remoteUrl = url),
+                ),
+            )
+        }
+    }
+
+    fun updateAgeSecretKey(secretKey: String) {
+        _uiState.update { state ->
+            state.copy(
+                ageSecretKey = secretKey,
+                hasChanges =
+                checkHasChanges(
+                    state.copy(ageSecretKey = secretKey),
+                ),
+            )
+        }
+    }`, 'EditProfileViewModel updateAgeSecretKey');
+  text = replaceOnce(text, `    private fun checkHasChanges(state: EditProfileUiState): Boolean = state.name != state.originalName ||
+        state.icon != state.originalIcon ||
+        state.remoteUrl != state.originalRemoteUrl ||
+        state.autoUpdate != state.originalAutoUpdate ||
+        state.autoUpdateInterval != state.originalAutoUpdateInterval`, `    private fun checkHasChanges(state: EditProfileUiState): Boolean = state.name != state.originalName ||
+        state.icon != state.originalIcon ||
+        state.remoteUrl != state.originalRemoteUrl ||
+        state.ageSecretKey.trim() != state.originalAgeSecretKey ||
+        state.autoUpdate != state.originalAutoUpdate ||
+        state.autoUpdateInterval != state.originalAutoUpdateInterval`, 'EditProfileViewModel checkHasChanges');
+  text = replaceOnce(text, `                // Save to database
+                ProfileManager.update(profile)
+
+                // Update UI state with new original values
+                _uiState.update {
+                    it.copy(
+                        originalName = state.name,
+                        originalIcon = state.icon,
+                        originalRemoteUrl = state.remoteUrl,
+                        originalAutoUpdate = state.autoUpdate,`, `                // Save to database
+                val normalizedAgeSecretKey = state.ageSecretKey.trim()
+                ProfileManager.update(profile)
+                ProfileAgeKeys.set(profile.id, normalizedAgeSecretKey)
+
+                // Update UI state with new original values
+                _uiState.update {
+                    it.copy(
+                        originalName = state.name,
+                        originalIcon = state.icon,
+                        originalRemoteUrl = state.remoteUrl,
+                        ageSecretKey = normalizedAgeSecretKey,
+                        originalAgeSecretKey = normalizedAgeSecretKey,
+                        originalAutoUpdate = state.autoUpdate,`, 'EditProfileViewModel saveChanges');
+  return replaceOnce(text,
+    'val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }',
+    'val content = HTTPClient().use { it.getString(state.remoteUrl.trim().ifEmpty { profile.typed.remoteURL }, state.ageSecretKey) }',
+    'EditProfileViewModel updateRemoteProfile');
+}
+
+export function overlayEditProfileScreen(text) {
+  text = text.replaceAll('\r\n', '\n');
+  text = replaceOnce(text, 'import androidx.compose.foundation.verticalScroll\n',
+    'import androidx.compose.foundation.text.KeyboardOptions\nimport androidx.compose.foundation.verticalScroll\n',
+    'EditProfileScreen KeyboardOptions import');
+  text = replaceOnce(text, 'import androidx.compose.material.icons.filled.Update\n',
+    'import androidx.compose.material.icons.filled.Update\nimport androidx.compose.material.icons.filled.Visibility\nimport androidx.compose.material.icons.filled.VisibilityOff\n',
+    'EditProfileScreen visibility icons imports');
+  text = replaceOnce(text, 'import androidx.compose.ui.res.stringResource\n',
+    'import androidx.compose.ui.res.stringResource\nimport androidx.compose.ui.text.input.KeyboardType\nimport androidx.compose.ui.text.input.PasswordVisualTransformation\nimport androidx.compose.ui.text.input.VisualTransformation\n',
+    'EditProfileScreen visual transformation imports');
+  text = replaceOnce(text, `    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current`, `    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var ageSecretKeyVisible by remember { mutableStateOf(false) }`, 'EditProfileScreen ageSecretKeyVisible state');
+  return replaceOnce(text, `                            OutlinedTextField(
+                                value = uiState.remoteUrl,
+                                onValueChange = viewModel::updateRemoteUrl,
+                                label = { Text(stringResource(R.string.profile_url)) },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                            )
+
+                            HorizontalDivider()`, `                            OutlinedTextField(
+                                value = uiState.remoteUrl,
+                                onValueChange = viewModel::updateRemoteUrl,
+                                label = { Text(stringResource(R.string.profile_url)) },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                            )
+
+                            OutlinedTextField(
+                                value = uiState.ageSecretKey,
+                                onValueChange = viewModel::updateAgeSecretKey,
+                                label = { Text(stringResource(R.string.profile_age_secret_key)) },
+                                placeholder = { Text(stringResource(R.string.profile_age_secret_key_hint)) },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                visualTransformation =
+                                if (ageSecretKeyVisible) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { ageSecretKeyVisible = !ageSecretKeyVisible }) {
+                                        Icon(
+                                            imageVector =
+                                            if (ageSecretKeyVisible) {
+                                                Icons.Default.VisibilityOff
+                                            } else {
+                                                Icons.Default.Visibility
+                                            },
+                                            contentDescription = null,
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            )
+
+                            HorizontalDivider()`, 'EditProfileScreen ageSecretKey field');
+}
+
+const ANDROID_AGE_STRINGS = {
+  values: {
+    label: 'Age Secret Key',
+    hint: 'Optional (AGE-SECRET-KEY-...)',
+  },
+  'values-zh-rCN': {
+    label: 'Age 私钥',
+    hint: '可选（AGE-SECRET-KEY-...）',
+  },
+  'values-zh-rTW': {
+    label: 'Age 私鑰',
+    hint: '可選（AGE-SECRET-KEY-...）',
+  },
+  'values-fa': {
+    label: 'کلید خصوصی Age',
+    hint: 'اختیاری (AGE-SECRET-KEY-...)',
+  },
+  'values-ru-rRU': {
+    label: 'Секретный ключ Age',
+    hint: 'Необязательно (AGE-SECRET-KEY-...)',
+  },
+};
+
+export function overlayAgeStrings(text, localeDirectory) {
+  const entry = ANDROID_AGE_STRINGS[localeDirectory];
+  if (!entry) return text;
+  text = text.replaceAll('\r\n', '\n');
+  const match = text.match(/^( *)<string name="profile_auto_update">[^<]*<\/string>$/m);
+  if (!match) throw new Error(`Upstream Android strings.xml (${localeDirectory}) changed; update the build overlay before releasing.`);
+  const indent = match[1];
+  const addition = `${indent}<string name="profile_age_secret_key">${entry.label}</string>\n${indent}<string name="profile_age_secret_key_hint">${entry.hint}</string>\n${match[0]}`;
+  return replaceOnce(text, match[0], addition, `strings.xml (${localeDirectory}) Age strings`);
+}
+
 export function androidUpdateChecker() {
   return `package io.nekohasekai.sfa.vendor
 
@@ -359,12 +810,28 @@ function overlayClient(client, version, versionCode) {
   writeFileSync(hookPath, overlayHookStatusClient(readFileSync(hookPath, 'utf8')));
   const hookErrorPath = join(client.directory, 'app/src/main/java/io/nekohasekai/sfa/utils/HookErrorClient.kt');
   writeFileSync(hookErrorPath, overlayHookErrorClient(readFileSync(hookErrorPath, 'utf8')));
+  writeFileSync(join(client.directory, 'app/src/main/java/io/nekohasekai/sfa/database/ProfileAgeKeys.kt'), profileAgeKeysSource());
+  for (const [relativePath, overlay] of [
+    ['app/src/main/java/io/nekohasekai/sfa/utils/HTTPClient.kt', overlayHTTPClient],
+    ['app/src/main/java/io/nekohasekai/sfa/database/ProfileManager.kt', overlayProfileManager],
+    ['app/src/main/java/io/nekohasekai/sfa/bg/UpdateProfileWork.kt', overlayUpdateProfileWork],
+    ['app/src/main/java/io/nekohasekai/sfa/compose/screen/dashboard/DashboardViewModel.kt', overlayDashboardViewModel],
+    ['app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileViewModel.kt', overlayNewProfileViewModel],
+    ['app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileScreen.kt', overlayNewProfileScreen],
+    ['app/src/main/java/io/nekohasekai/sfa/compose/screen/profile/EditProfileViewModel.kt', overlayEditProfileViewModel],
+    ['app/src/main/java/io/nekohasekai/sfa/compose/screen/profile/EditProfileScreen.kt', overlayEditProfileScreen],
+  ]) {
+    const filePath = join(client.directory, relativePath);
+    writeFileSync(filePath, overlay(readFileSync(filePath, 'utf8')));
+  }
   const resources = join(client.directory, 'app/src/main/res');
   for (const entry of readdirSync(resources)) {
     const strings = join(resources, entry, 'strings.xml');
     if (!existsSync(strings)) continue;
-    const text = readFileSync(strings, 'utf8');
-    writeFileSync(strings, text.replace(/(<string\s+name="app_name"[^>]*>)[^<]*(<\/string>)/g, `$1${APP_NAME}$2`));
+    let text = readFileSync(strings, 'utf8');
+    text = text.replace(/(<string\s+name="app_name"[^>]*>)[^<]*(<\/string>)/g, `$1${APP_NAME}$2`);
+    text = overlayAgeStrings(text, entry);
+    writeFileSync(strings, text);
   }
   // Keep broadcast actions separate while preserving the upstream class namespace.
   const actions = [

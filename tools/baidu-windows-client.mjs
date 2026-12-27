@@ -207,6 +207,712 @@ function Copy-VerifiedDirectoryTree`);
   replace(c('src/main/worker.ts'), 'sing-box-worker.', 'sing-box-baidu-worker.', 2);
   replace(c('src/main/worker.ts'), 'http://sing-box-worker', 'http://sing-box-baidu-worker');
   replace(c('src/main/daemon.ts'), 'Administrators\\\\sing-box"', 'Administrators\\\\sing-box-baidu"');
+  replaceBlock(c('src/main/database.ts'), `    CREATE TABLE IF NOT EXISTS remote_servers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      secret TEXT NOT NULL,
+      item_order INTEGER NOT NULL
+    );\`,`, `    CREATE TABLE IF NOT EXISTS remote_servers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      secret TEXT NOT NULL,
+      item_order INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS profile_age_keys (
+      profile_id TEXT PRIMARY KEY,
+      secret_key TEXT NOT NULL
+    );\`,`);
+  replaceBlock(c('src/shared/ipc.ts'), `export interface ProfileMetadata {
+  id: string;
+  name: string;
+  type: ProfileType;
+  remoteUrl?: string;
+  autoUpdate: boolean;
+  autoUpdateIntervalMinutes: number;
+  lastUpdated?: number;
+}`, `export interface ProfileMetadata {
+  id: string;
+  name: string;
+  type: ProfileType;
+  remoteUrl?: string;
+  ageSecretKey?: string;
+  autoUpdate: boolean;
+  autoUpdateIntervalMinutes: number;
+  lastUpdated?: number;
+}`);
+  replaceBlock(c('src/shared/ipc.ts'), `export interface ProfileCreate {
+  name: string;
+  type: ProfileType;
+  content?: string;
+  remoteUrl?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}
+
+export interface ProfileMetadataPatch {
+  name?: string;
+  remoteUrl?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}`, `export interface ProfileCreate {
+  name: string;
+  type: ProfileType;
+  content?: string;
+  remoteUrl?: string;
+  ageSecretKey?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}
+
+export interface ProfileMetadataPatch {
+  name?: string;
+  remoteUrl?: string;
+  ageSecretKey?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}`);
+  const profilesFile = c('src/main/profiles.ts');
+  replaceBlock(profilesFile, `import { copyFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";`,
+    `import { spawn } from "node:child_process";
+import { copyFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";`);
+  replaceBlock(profilesFile, `import { Preference, settingsDatabase } from "./database";`,
+    `import { Preference, settingsDatabase } from "./database";
+import { daemonBinaryPath } from "./repair";`);
+  replaceBlock(profilesFile, `const MAXIMUM_REMOTE_PROFILE_BYTES = 16 * 1024 * 1024;`,
+    `const MAXIMUM_REMOTE_PROFILE_BYTES = 16 * 1024 * 1024;
+const MAXIMUM_AGE_PLAINTEXT_BYTES = 64 * 1024 * 1024;
+const AGE_DECRYPT_TIMEOUT_MILLISECONDS = 15_000;`);
+  replaceBlock(profilesFile, `function profileFromRow(row: ProfileRow): ProfileMetadata {
+  const profile: ProfileMetadata = {
+    id: row.id,
+    name: row.name,
+    type: row.type as ProfileType,
+    autoUpdate: row.auto_update !== 0,
+    autoUpdateIntervalMinutes: row.auto_update_interval_minutes,
+  };
+  if (row.remote_url !== null) {
+    profile.remoteUrl = row.remote_url;
+  }
+  if (row.last_updated !== null) {
+    profile.lastUpdated = row.last_updated;
+  }
+  return profile;
+}
+
+function listProfiles(): ProfileMetadata[] {
+  const rows = settingsDatabase()
+    .prepare("SELECT * FROM profiles ORDER BY item_order ASC")
+    .all() as unknown as ProfileRow[];
+  return rows.map(profileFromRow);
+}
+
+function selectedProfileId(): string | null {
+  return selectedProfilePreference.get();
+}
+
+function writeSelectedProfileId(id: string | null): void {
+  selectedProfilePreference.set(id);
+}
+
+function findProfile(id: string): ProfileMetadata {
+  const row = settingsDatabase()
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .get(id) as ProfileRow | undefined;
+  if (row === undefined) {
+    throw new Error(\`profile not found: \${id}\`);
+  }
+  return profileFromRow(row);
+}`, `interface ProfileAgeKeyRow {
+  profile_id: string;
+  secret_key: string;
+}
+
+function normalizeAgeSecretKey(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? "";
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function loadProfileAgeKeys(): Map<string, string> {
+  const rows = settingsDatabase()
+    .prepare("SELECT profile_id, secret_key FROM profile_age_keys")
+    .all() as unknown as ProfileAgeKeyRow[];
+  const result = new Map<string, string>();
+  for (const row of rows) {
+    const normalized = normalizeAgeSecretKey(row.secret_key);
+    if (normalized !== undefined) {
+      result.set(row.profile_id, normalized);
+    }
+  }
+  return result;
+}
+
+function loadProfileAgeKey(id: string): string | undefined {
+  const row = settingsDatabase()
+    .prepare("SELECT secret_key FROM profile_age_keys WHERE profile_id = ?")
+    .get(id) as Pick<ProfileAgeKeyRow, "secret_key"> | undefined;
+  return row === undefined ? undefined : normalizeAgeSecretKey(row.secret_key);
+}
+
+function writeProfileAgeKey(
+  store: ReturnType<typeof settingsDatabase>,
+  id: string,
+  ageSecretKey: string | undefined,
+): void {
+  const normalized = normalizeAgeSecretKey(ageSecretKey);
+  if (normalized === undefined) {
+    store.prepare("DELETE FROM profile_age_keys WHERE profile_id = ?").run(id);
+  } else {
+    store
+      .prepare(
+        \`INSERT INTO profile_age_keys (profile_id, secret_key) VALUES (?, ?)
+         ON CONFLICT(profile_id) DO UPDATE SET secret_key = excluded.secret_key\`,
+      )
+      .run(id, normalized);
+  }
+}
+
+function profileFromRow(
+  row: ProfileRow,
+  ageSecretKey?: string,
+): ProfileMetadata {
+  const profile: ProfileMetadata = {
+    id: row.id,
+    name: row.name,
+    type: row.type as ProfileType,
+    autoUpdate: row.auto_update !== 0,
+    autoUpdateIntervalMinutes: row.auto_update_interval_minutes,
+  };
+  if (row.remote_url !== null) {
+    profile.remoteUrl = row.remote_url;
+  }
+  if (ageSecretKey !== undefined) {
+    profile.ageSecretKey = ageSecretKey;
+  }
+  if (row.last_updated !== null) {
+    profile.lastUpdated = row.last_updated;
+  }
+  return profile;
+}
+
+function listProfiles(): ProfileMetadata[] {
+  const rows = settingsDatabase()
+    .prepare("SELECT * FROM profiles ORDER BY item_order ASC")
+    .all() as unknown as ProfileRow[];
+  const ageKeys = loadProfileAgeKeys();
+  return rows.map((row) => profileFromRow(row, ageKeys.get(row.id)));
+}
+
+function selectedProfileId(): string | null {
+  return selectedProfilePreference.get();
+}
+
+function writeSelectedProfileId(id: string | null): void {
+  selectedProfilePreference.set(id);
+}
+
+function findProfile(id: string): ProfileMetadata {
+  const row = settingsDatabase()
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .get(id) as ProfileRow | undefined;
+  if (row === undefined) {
+    throw new Error(\`profile not found: \${id}\`);
+  }
+  return profileFromRow(row, loadProfileAgeKey(id));
+}`);
+  replaceBlock(profilesFile, `async function readLimitedResponse(
+  response: Response,
+  maximumBytes: number,
+): Promise<string> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
+    throw new Error(\`response exceeds \${maximumBytes} bytes\`);
+  }
+  if (response.body === null) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalLength = 0;
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) {
+      break;
+    }
+    totalLength += result.value.byteLength;
+    if (totalLength > maximumBytes) {
+      await reader.cancel();
+      throw new Error(\`response exceeds \${maximumBytes} bytes\`);
+    }
+    chunks.push(Buffer.from(result.value));
+  }
+  return Buffer.concat(chunks, totalLength).toString("utf-8");
+}
+
+// Mirrors libbox's HTTPClient (experimental/libbox/http.go): SetURL turns
+// URL userinfo into a basic Authorization header, and Execute accepts only
+// HTTP 200, reporting other statuses as "HTTP <Status>: <body>".
+async function fetchRemoteContent(remoteUrl: string): Promise<string> {
+  const requestUrl = new URL(remoteUrl);
+  const headers = new Headers({ "User-Agent": userAgent() });
+  if (requestUrl.username !== "" || requestUrl.password !== "") {
+    const credentials = \`\${decodeURIComponent(requestUrl.username)}:\${decodeURIComponent(requestUrl.password)}\`;
+    headers.set(
+      "Authorization",
+      \`Basic \${Buffer.from(credentials).toString("base64")}\`,
+    );
+    requestUrl.username = "";
+    requestUrl.password = "";
+  }
+  const response = await fetch(requestUrl, {
+    headers,
+    signal: AbortSignal.timeout(REMOTE_REQUEST_TIMEOUT_MILLISECONDS),
+  });
+  if (response.status !== 200) {
+    const status =
+      response.statusText === ""
+        ? String(response.status)
+        : \`\${response.status} \${response.statusText}\`;
+    let body: string;
+    try {
+      body = await readLimitedResponse(response, MAXIMUM_REMOTE_ERROR_BYTES);
+    } catch (error) {
+      throw new Error(
+        \`HTTP \${status}: \${error instanceof Error ? error.message : String(error)}\`,
+      );
+    }
+    throw new Error(\`HTTP \${status}: \${body}\`);
+  }
+  return await readLimitedResponse(response, MAXIMUM_REMOTE_PROFILE_BYTES);
+}`, `async function readLimitedResponseBytes(
+  response: Response,
+  maximumBytes: number,
+): Promise<Buffer> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
+    throw new Error(\`response exceeds \${maximumBytes} bytes\`);
+  }
+  if (response.body === null) {
+    return Buffer.alloc(0);
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalLength = 0;
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) {
+      break;
+    }
+    totalLength += result.value.byteLength;
+    if (totalLength > maximumBytes) {
+      await reader.cancel();
+      throw new Error(\`response exceeds \${maximumBytes} bytes\`);
+    }
+    chunks.push(Buffer.from(result.value));
+  }
+  return Buffer.concat(chunks, totalLength);
+}
+
+async function readLimitedResponse(
+  response: Response,
+  maximumBytes: number,
+): Promise<string> {
+  return (await readLimitedResponseBytes(response, maximumBytes)).toString("utf-8");
+}
+
+const AGE_BINARY_HEADER = Buffer.from("age-encryption.org/v1\\n");
+const AGE_ARMOR_HEADER = "-----BEGIN AGE ENCRYPTED FILE-----";
+
+function isAgeEncryptedBytes(bytes: Buffer): boolean {
+  if (
+    bytes.length >= AGE_BINARY_HEADER.length &&
+    bytes.subarray(0, AGE_BINARY_HEADER.length).equals(AGE_BINARY_HEADER)
+  ) {
+    return true;
+  }
+  let offset = 0;
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    offset = 3;
+  }
+  while (
+    offset < bytes.length &&
+    (bytes[offset] === 0x20 ||
+      bytes[offset] === 0x09 ||
+      bytes[offset] === 0x0d ||
+      bytes[offset] === 0x0a)
+  ) {
+    offset += 1;
+  }
+  const headerEnd = offset + AGE_ARMOR_HEADER.length;
+  if (headerEnd >= bytes.length) {
+    return false;
+  }
+  if (bytes.subarray(offset, headerEnd).toString("ascii") !== AGE_ARMOR_HEADER) {
+    return false;
+  }
+  return bytes[headerEnd] === 0x0a || bytes[headerEnd] === 0x0d;
+}
+
+function decryptAgeContent(bytes: Buffer, secretKey: string): Promise<string> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(daemonBinaryPath(), ["decrypt-age"], {
+      stdio: "pipe",
+      windowsHide: true,
+    });
+    const stdoutChunks: Buffer[] = [];
+    let stdoutLength = 0;
+    let stderrText = "";
+    let settled = false;
+    const finishError = (error: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      rejectPromise(error);
+    };
+    const timer = setTimeout(
+      () => finishError(new Error("age decryption timed out")),
+      AGE_DECRYPT_TIMEOUT_MILLISECONDS,
+    );
+    const { stdin, stdout, stderr } = child;
+    if (stdin === null || stdout === null || stderr === null) {
+      finishError(new Error("age decryption pipes unavailable"));
+      return;
+    }
+    child.once("error", (error) => finishError(error));
+    stdin.on("error", () => {});
+    stdout.on("data", (chunk: Buffer) => {
+      stdoutLength += chunk.byteLength;
+      if (stdoutLength > MAXIMUM_AGE_PLAINTEXT_BYTES) {
+        finishError(
+          new Error(\`decrypted age content exceeds \${MAXIMUM_AGE_PLAINTEXT_BYTES} bytes\`),
+        );
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    stderr.setEncoding("utf-8");
+    stderr.on("data", (chunk: string) => {
+      if (stderrText.length < MAXIMUM_REMOTE_ERROR_BYTES) {
+        stderrText = (stderrText + chunk).slice(0, MAXIMUM_REMOTE_ERROR_BYTES);
+      }
+    });
+    child.once("close", (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const message = stderrText.trim();
+        rejectPromise(
+          new Error(message === "" ? \`age decryption failed (exit \${code ?? 1})\` : message),
+        );
+        return;
+      }
+      resolvePromise(Buffer.concat(stdoutChunks, stdoutLength).toString("utf-8"));
+    });
+    stdin.end(
+      JSON.stringify({
+        secret_key: secretKey,
+        data_base64: bytes.toString("base64"),
+      }),
+    );
+  });
+}
+
+// Mirrors libbox's HTTPClient (experimental/libbox/http.go): SetURL turns
+// URL userinfo into a basic Authorization header, and Execute accepts only
+// HTTP 200, reporting other statuses as "HTTP <Status>: <body>".
+async function fetchRemoteContent(
+  remoteUrl: string,
+  ageSecretKey?: string,
+): Promise<string> {
+  const requestUrl = new URL(remoteUrl);
+  requestUrl.hash = "";
+  const headers = new Headers({ "User-Agent": userAgent() });
+  if (requestUrl.username !== "" || requestUrl.password !== "") {
+    const credentials = \`\${decodeURIComponent(requestUrl.username)}:\${decodeURIComponent(requestUrl.password)}\`;
+    headers.set(
+      "Authorization",
+      \`Basic \${Buffer.from(credentials).toString("base64")}\`,
+    );
+    requestUrl.username = "";
+    requestUrl.password = "";
+  }
+  const response = await fetch(requestUrl, {
+    headers,
+    signal: AbortSignal.timeout(REMOTE_REQUEST_TIMEOUT_MILLISECONDS),
+  });
+  if (response.status !== 200) {
+    const status =
+      response.statusText === ""
+        ? String(response.status)
+        : \`\${response.status} \${response.statusText}\`;
+    let body: string;
+    try {
+      body = await readLimitedResponse(response, MAXIMUM_REMOTE_ERROR_BYTES);
+    } catch (error) {
+      throw new Error(
+        \`HTTP \${status}: \${error instanceof Error ? error.message : String(error)}\`,
+      );
+    }
+    throw new Error(\`HTTP \${status}: \${body}\`);
+  }
+  const rawBytes = await readLimitedResponseBytes(
+    response,
+    MAXIMUM_REMOTE_PROFILE_BYTES,
+  );
+  const normalizedKey = normalizeAgeSecretKey(ageSecretKey);
+  if (normalizedKey !== undefined || isAgeEncryptedBytes(rawBytes)) {
+    return await decryptAgeContent(rawBytes, normalizedKey ?? "");
+  }
+  return rawBytes.toString("utf-8");
+}`);
+  replaceBlock(profilesFile, `        profile.lastUpdated ?? null,
+        nextOrder,
+      );
+    writeSelectedProfileId(profile.id);
+  })();`, `        profile.lastUpdated ?? null,
+        nextOrder,
+      );
+    if (profile.type === "remote") {
+      writeProfileAgeKey(store, profile.id, profile.ageSecretKey);
+    }
+    writeSelectedProfileId(profile.id);
+  })();`);
+  replaceBlock(profilesFile, `    const remoteContent = await fetchRemoteContent(profile.remoteUrl);`,
+    `    const remoteContent = await fetchRemoteContent(
+      profile.remoteUrl,
+      profile.ageSecretKey,
+    );`);
+  replaceBlock(profilesFile, `      profile.remoteUrl = init.remoteUrl;
+      content = await fetchRemoteContent(init.remoteUrl);`, `      profile.remoteUrl = init.remoteUrl;
+      const ageSecretKey = normalizeAgeSecretKey(init.ageSecretKey);
+      if (ageSecretKey !== undefined) {
+        profile.ageSecretKey = ageSecretKey;
+      }
+      content = await fetchRemoteContent(init.remoteUrl, ageSecretKey);`);
+  replaceBlock(profilesFile, `      let remoteContent: string | null = null;
+      if (
+        patch.remoteUrl !== undefined &&
+        profile.type === "remote" &&
+        patch.remoteUrl !== profile.remoteUrl
+      ) {
+        remoteContent = await fetchRemoteContent(patch.remoteUrl);
+        await checkConfig(remoteContent);
+        await atomicWriteFile(contentPath(id), remoteContent);
+      }
+      const store = settingsDatabase();
+      store.transaction(() => {
+        if (patch.name !== undefined) {
+          store
+            .prepare("UPDATE profiles SET name = ? WHERE id = ?")
+            .run(patch.name, id);
+        }
+        if (patch.remoteUrl !== undefined && profile.type === "remote") {
+          store
+            .prepare(
+              "UPDATE profiles SET remote_url = ?, last_updated = ? WHERE id = ?",
+            )
+            .run(
+              patch.remoteUrl,
+              remoteContent === null
+                ? (profile.lastUpdated ?? null)
+                : Date.now(),
+              id,
+            );
+        }`, `      let remoteContent: string | null = null;
+      const nextRemoteUrl = patch.remoteUrl ?? profile.remoteUrl;
+      const nextAgeSecretKey =
+        patch.ageSecretKey !== undefined
+          ? normalizeAgeSecretKey(patch.ageSecretKey)
+          : profile.ageSecretKey;
+      const remoteUrlChanged =
+        patch.remoteUrl !== undefined && patch.remoteUrl !== profile.remoteUrl;
+      const ageSecretKeyChanged =
+        patch.ageSecretKey !== undefined &&
+        nextAgeSecretKey !== profile.ageSecretKey;
+      if (
+        profile.type === "remote" &&
+        nextRemoteUrl !== undefined &&
+        (remoteUrlChanged || ageSecretKeyChanged)
+      ) {
+        remoteContent = await fetchRemoteContent(
+          nextRemoteUrl,
+          nextAgeSecretKey,
+        );
+        await checkConfig(remoteContent);
+        await atomicWriteFile(contentPath(id), remoteContent);
+      }
+      const store = settingsDatabase();
+      store.transaction(() => {
+        if (patch.name !== undefined) {
+          store
+            .prepare("UPDATE profiles SET name = ? WHERE id = ?")
+            .run(patch.name, id);
+        }
+        if (
+          profile.type === "remote" &&
+          (patch.remoteUrl !== undefined || remoteContent !== null)
+        ) {
+          store
+            .prepare(
+              "UPDATE profiles SET remote_url = ?, last_updated = ? WHERE id = ?",
+            )
+            .run(
+              nextRemoteUrl ?? null,
+              remoteContent === null
+                ? (profile.lastUpdated ?? null)
+                : Date.now(),
+              id,
+            );
+        }
+        if (profile.type === "remote" && patch.ageSecretKey !== undefined) {
+          writeProfileAgeKey(store, id, nextAgeSecretKey);
+        }`);
+  replaceBlock(profilesFile, `      store.transaction(() => {
+        store.prepare("DELETE FROM profiles WHERE id = ?").run(id);`, `      store.transaction(() => {
+        store.prepare("DELETE FROM profile_age_keys WHERE profile_id = ?").run(id);
+        store.prepare("DELETE FROM profiles WHERE id = ?").run(id);`);
+
+  const d = file => `${DASHBOARD}/${file}`;
+  replaceBlock(d('src/app/desktop.ts'), `export interface DesktopProfile {
+  id: string;
+  name: string;
+  type: DesktopProfileType;
+  remoteUrl?: string;
+  autoUpdate: boolean;
+  autoUpdateIntervalMinutes: number;
+  lastUpdated?: number;
+}`, `export interface DesktopProfile {
+  id: string;
+  name: string;
+  type: DesktopProfileType;
+  remoteUrl?: string;
+  ageSecretKey?: string;
+  autoUpdate: boolean;
+  autoUpdateIntervalMinutes: number;
+  lastUpdated?: number;
+}`);
+  replaceBlock(d('src/app/desktop.ts'), `export interface DesktopProfileCreate {
+  name: string;
+  type: DesktopProfileType;
+  content?: string;
+  remoteUrl?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}
+
+export interface DesktopProfilePatch {
+  name?: string;
+  remoteUrl?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}`, `export interface DesktopProfileCreate {
+  name: string;
+  type: DesktopProfileType;
+  content?: string;
+  remoteUrl?: string;
+  ageSecretKey?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}
+
+export interface DesktopProfilePatch {
+  name?: string;
+  remoteUrl?: string;
+  ageSecretKey?: string;
+  autoUpdate?: boolean;
+  autoUpdateIntervalMinutes?: number;
+}`);
+  replaceBlock(d('src/app/translations.ts'),
+    `  "Auto Update": { "zh-Hans": "自动更新", "zh-Hant": "自動更新", "fa": "به‌روزرسانی خودکار", "ru": "Автообновление" },`,
+    `  "Age Secret Key": { "zh-Hans": "Age 私钥", "zh-Hant": "Age 私鑰", "fa": "کلید خصوصی Age", "ru": "Секретный ключ Age" },
+  "Optional (AGE-SECRET-KEY-...)": { "zh-Hans": "可选（AGE-SECRET-KEY-...）", "zh-Hant": "可選（AGE-SECRET-KEY-...）", "fa": "اختیاری (AGE-SECRET-KEY-...)", "ru": "Необязательно (AGE-SECRET-KEY-...)" },
+  "Auto Update": { "zh-Hans": "自动更新", "zh-Hant": "自動更新", "fa": "به‌روزرسانی خودکار", "ru": "Автообновление" },`);
+  const profileViews = d('src/views/ProfileViews.tsx');
+  replaceBlock(profileViews, `  QRCode,
+  Select,`, `  QRCode,
+  SecretInput,
+  Select,`);
+  replaceBlock(profileViews, `  const [remoteUrl, setRemoteUrl] = useState(props.initial?.remoteUrl ?? "");
+  const [autoUpdate, setAutoUpdate] = useState(true);`, `  const [remoteUrl, setRemoteUrl] = useState(props.initial?.remoteUrl ?? "");
+  const [ageSecretKey, setAgeSecretKey] = useState("");
+  const [autoUpdate, setAutoUpdate] = useState(true);`);
+  replaceBlock(profileViews, `        remoteUrl: type === "remote" ? remoteUrl.trim() : undefined,
+        autoUpdate: type === "remote" ? autoUpdate : false,`, `        remoteUrl: type === "remote" ? remoteUrl.trim() : undefined,
+        ageSecretKey: type === "remote" ? ageSecretKey.trim() || undefined : undefined,
+        autoUpdate: type === "remote" ? autoUpdate : false,`);
+  replaceBlock(profileViews, `          <Field label={t("URL")}>
+            <input
+              className="input"
+              value={remoteUrl}
+              onChange={(event) => setRemoteUrl(event.target.value)}
+              placeholder="https://"
+            />
+          </Field>
+          <Toggle label={t("Auto Update")} value={autoUpdate} onChange={setAutoUpdate} />`, `          <Field label={t("URL")}>
+            <input
+              className="input"
+              value={remoteUrl}
+              onChange={(event) => setRemoteUrl(event.target.value)}
+              placeholder="https://"
+            />
+          </Field>
+          <Field label={t("Age Secret Key")}>
+            <SecretInput
+              value={ageSecretKey}
+              onChange={setAgeSecretKey}
+              placeholder={t("Optional (AGE-SECRET-KEY-...)")}
+            />
+          </Field>
+          <Toggle label={t("Auto Update")} value={autoUpdate} onChange={setAutoUpdate} />`);
+  replaceBlock(profileViews, `  const [remoteUrl, setRemoteUrl] = useState(profile.remoteUrl ?? "");
+  const [autoUpdate, setAutoUpdate] = useState(profile.autoUpdate);`, `  const [remoteUrl, setRemoteUrl] = useState(profile.remoteUrl ?? "");
+  const [ageSecretKey, setAgeSecretKey] = useState(profile.ageSecretKey ?? "");
+  const [autoUpdate, setAutoUpdate] = useState(profile.autoUpdate);`);
+  replaceBlock(profileViews, `    (profile.type === "remote" &&
+      (remoteUrl.trim() !== (profile.remoteUrl ?? "") ||
+        autoUpdate !== profile.autoUpdate ||`, `    (profile.type === "remote" &&
+      (remoteUrl.trim() !== (profile.remoteUrl ?? "") ||
+        ageSecretKey.trim() !== (profile.ageSecretKey ?? "") ||
+        autoUpdate !== profile.autoUpdate ||`);
+  replaceBlock(profileViews, `        remoteUrl: profile.type === "remote" ? remoteUrl.trim() : undefined,
+        autoUpdate,`, `        remoteUrl: profile.type === "remote" ? remoteUrl.trim() : undefined,
+        ageSecretKey: profile.type === "remote" ? ageSecretKey.trim() : undefined,
+        autoUpdate,`);
+  replaceBlock(profileViews, `          <Field label={t("URL")}>
+            <input
+              className="input"
+              value={remoteUrl}
+              onChange={(event) => setRemoteUrl(event.target.value)}
+            />
+          </Field>
+          <Toggle label={t("Auto Update")} value={autoUpdate} onChange={setAutoUpdate} />`, `          <Field label={t("URL")}>
+            <input
+              className="input"
+              value={remoteUrl}
+              onChange={(event) => setRemoteUrl(event.target.value)}
+            />
+          </Field>
+          <Field label={t("Age Secret Key")}>
+            <SecretInput
+              value={ageSecretKey}
+              onChange={setAgeSecretKey}
+              placeholder={t("Optional (AGE-SECRET-KEY-...)")}
+            />
+          </Field>
+          <Toggle label={t("Auto Update")} value={autoUpdate} onChange={setAutoUpdate} />`);
+
   replace('experimental/boxdd/main.go', 'const serviceName = "sing-box-daemon"', 'const serviceName = "sing-box-baidu-daemon"');
   replace('experimental/boxdd/cmd_service_windows.go', '"sing-box Service"', '"sing-box Baidu Service"');
   replace('experimental/boxdd/cmd_service_windows.go', '"Privileged service for sing-box"', '"Privileged service for sing-box Baidu"');
@@ -271,8 +977,11 @@ function prepare(root, version) {
 
 export function validateChangedSourceScope(root, state) {
   const rootPaths = state.patches.map(patch => patch.file).filter(file => !file.startsWith(`${CLIENT}/`));
+  const dashboardPaths = state.patches.map(patch => patch.file)
+    .filter(file => file.startsWith(`${DASHBOARD}/`)).map(file => file.slice(DASHBOARD.length + 1));
   const clientPaths = state.patches.map(patch => patch.file)
-    .filter(file => file.startsWith(`${CLIENT}/`)).map(file => file.slice(CLIENT.length + 1));
+    .filter(file => file.startsWith(`${CLIENT}/`) && !file.startsWith(`${DASHBOARD}/`))
+    .map(file => file.slice(CLIENT.length + 1));
   // A submodule with only untracked build/cache output is reported dirty by
   // --ignore-submodules=none even when its own tracked diff is empty. This gate
   // binds tracked source changes; check the read-only theme vendor separately.
@@ -299,10 +1008,12 @@ export function validateChangedSourceScope(root, state) {
       assert.equal(hash(readFileSync(join(root, output.file))), output.sha256,
         'A declared dashboard generator output changed after generation.');
     }
-    const expectedDashboard = generated.filter(output => output.changed)
-      .map(output => output.file.slice(DASHBOARD.length + 1)).sort();
+    const expectedDashboard = [...new Set([
+      ...dashboardPaths,
+      ...generated.filter(output => output.changed).map(output => output.file.slice(DASHBOARD.length + 1)),
+    ])].sort();
     assert.deepEqual(changed(join(root, DASHBOARD)), expectedDashboard,
-      'Dashboard tracked changes do not exactly match its declared generated icon file.');
+      'Dashboard tracked changes do not exactly match its declared overlay and generated icon file.');
   }
   assert.deepEqual(changed(root), [...rootPaths, CLIENT].sort(),
     'Root tracked working changes do not exactly match the declared Windows overlay.');
@@ -339,12 +1050,20 @@ function build(root) {
   // digest; the package command reruns the generator and must reproduce it.
   run(root, 'pnpm', ['-C', DASHBOARD, 'install', '--frozen-lockfile']);
   run(root, 'pnpm', ['-C', DASHBOARD, 'generate']);
+  const declaredDashboardPaths = new Set(
+    state.patches.map(patch => patch.file)
+      .filter(file => file.startsWith(`${DASHBOARD}/`))
+      .map(file => file.slice(DASHBOARD.length + 1)),
+  );
   const dashboardChanges = git(join(root, DASHBOARD), 'diff', '--ignore-submodules=untracked', '--name-only', 'HEAD', '--')
     .split(/\r?\n/).filter(Boolean);
-  assert(dashboardChanges.every(file => file === 'src/components/iconPaths.ts'),
-    `Unexpected dashboard generator changes: ${dashboardChanges.join(', ')}`);
+  const unexpectedDashboardChanges = dashboardChanges.filter(
+    file => file !== 'src/components/iconPaths.ts' && !declaredDashboardPaths.has(file),
+  );
+  assert.deepEqual(unexpectedDashboardChanges, [],
+    `Unexpected dashboard generator changes: ${unexpectedDashboardChanges.join(', ')}`);
   state.generated = [{ file: GENERATED_ICON_PATHS, sha256: hash(readFileSync(join(root, GENERATED_ICON_PATHS))),
-    command: ['pnpm', '-C', DASHBOARD, 'generate'], changed: dashboardChanges.length !== 0 }];
+    command: ['pnpm', '-C', DASHBOARD, 'generate'], changed: dashboardChanges.includes('src/components/iconPaths.ts') }];
   writeFileSync(statePath(root), JSON.stringify(state, null, 2) + '\n');
   validateState(root);
   run(root, 'pnpm', ['-C', CLIENT, 'package:win', '--', 'x64']);
