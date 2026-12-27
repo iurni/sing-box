@@ -554,3 +554,49 @@ func TestAndroidAgeOverlaysAgainstPinnedClient(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlayClientHandlesNonDirResFiles(t *testing.T) {
+	root := repoRoot(t)
+	src := filepath.Join(root, "clients", "android")
+	if _, err := os.Stat(filepath.Join(src, "app", "build.gradle.kts")); err != nil {
+		t.Skip("Pinned Android client checkout not present")
+	}
+	dst := t.TempDir()
+	err := filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		return executil.CopyFile(path, target)
+	})
+	if err != nil {
+		t.Fatalf("copy android client fixture: %v", err)
+	}
+	// Ensure a top-level file like resources.properties inside res/ does not cause ENOTDIR.
+	if err := os.WriteFile(filepath.Join(dst, "app", "src", "main", "res", "resources.properties"), []byte("unqualifiedResLocale=en\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := overlayClient(pinnedClientInfo{Directory: dst, Commit: "test"}, "1.14.11-baidu.123", 12345); err != nil {
+		t.Fatalf("overlayClient failed: %v", err)
+	}
+	props, err := os.ReadFile(filepath.Join(dst, "version.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(props), "VERSION_NAME=1.14.11-baidu.123") || !strings.Contains(string(props), "VERSION_CODE=12345") {
+		t.Fatalf("unexpected version.properties: %s", string(props))
+	}
+}

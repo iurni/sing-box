@@ -138,8 +138,8 @@ func TestWindowsMigration(t *testing.T) {
 	}
 	migration := plan.Files["clients/desktop/build/installer-data.ps1"].After
 	reInit := regexp.MustCompile(`(?m)^    Initialize-TransitionStateStorage\r?$`)
-	sandbox := reInit.ReplaceAllString(migration, `    $StatePath = Join-Path $PSScriptRoot "data-transition.json"`)
-	if sandbox == migration {
+	sandbox := reInit.ReplaceAllLiteralString(migration, `    $StatePath = Join-Path $PSScriptRoot "data-transition.json"`)
+	if sandbox == migration || !strings.Contains(sandbox, `$StatePath = Join-Path $PSScriptRoot "data-transition.json"`) {
 		t.Fatal("failed to replace Initialize-TransitionStateStorage")
 	}
 	script := filepath.Join(fixture, "migration.ps1")

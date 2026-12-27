@@ -1254,6 +1254,9 @@ func overlayClient(client pinnedClientInfo, version string, versionCode int) err
 		return err
 	}
 	for _, entry := range resEntries {
+		if !entry.IsDir() {
+			continue
+		}
 		stringsPath := filepath.Join(resources, entry.Name(), "strings.xml")
 		raw, err := os.ReadFile(stringsPath)
 		if err != nil {
