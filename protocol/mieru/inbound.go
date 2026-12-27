@@ -486,6 +486,10 @@ func buildMieruServerConfig(options option.MieruInboundOptions) (*mierupb.Server
 }
 
 func validateMieruInboundOptions(options option.MieruInboundOptions) error {
+	//nolint:staticcheck
+	if options.ProxyProtocol || options.ProxyProtocolAcceptNoHeader {
+		return E.New("Proxy Protocol is deprecated and removed in sing-box 1.6.0")
+	}
 	if options.ListenPort == 0 && len(options.ListenPortRanges) == 0 {
 		return E.New("either listen_port or listen_ports must be set")
 	}
@@ -500,6 +504,7 @@ func validateMieruInboundOptions(options option.MieruInboundOptions) error {
 	if len(options.Users) == 0 {
 		return E.New("users is empty")
 	}
+	seenUsers := make(map[string]struct{}, len(options.Users))
 	for _, user := range options.Users {
 		if user.Name == "" {
 			return E.New("username is empty")
@@ -507,6 +512,10 @@ func validateMieruInboundOptions(options option.MieruInboundOptions) error {
 		if user.Password == "" {
 			return E.New("password is empty")
 		}
+		if _, dup := seenUsers[user.Name]; dup {
+			return fmt.Errorf("duplicate user name %q", user.Name)
+		}
+		seenUsers[user.Name] = struct{}{}
 	}
 	if options.MTU != 0 && (options.MTU < 1280 || options.MTU > 1500) {
 		return fmt.Errorf("mtu %d is out of range [1280, 1500]", options.MTU)

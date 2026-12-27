@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/bufio/deadline"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
@@ -103,6 +104,13 @@ func TestValidateMieruInbound(t *testing.T) {
 		{"missing port", func(o *option.MieruInboundOptions) { o.ListenPort = 0 }, false},
 		{"missing password", func(o *option.MieruInboundOptions) {
 			o.Users = []option.MieruUser{{Name: "test", Password: ""}}
+		}, false},
+		{"duplicate user", func(o *option.MieruInboundOptions) {
+			o.Users = []option.MieruUser{{Name: "dup", Password: "a"}, {Name: "dup", Password: "b"}}
+		}, false},
+		{"deprecated proxy protocol", func(o *option.MieruInboundOptions) {
+			//nolint:staticcheck
+			o.ProxyProtocol = true
 		}, false},
 		{"bad port range", func(o *option.MieruInboundOptions) {
 			o.ListenPort = 0
@@ -626,6 +634,9 @@ func TestMieruEarlyPacketConnRoundTripAndClose(t *testing.T) {
 	p1, p2 := net.Pipe()
 	defer p2.Close()
 	pc2 := newMieruEarlyPacketConn(p1, earlyReq)
+	if !deadline.NeedAdditionalReadDeadline(pc2) {
+		t.Fatal("expected NeedAdditionalReadDeadline(mieruPacketConn) == true")
+	}
 	done := make(chan error, 1)
 	go func() {
 		b := buf.NewPacket()
@@ -642,6 +653,31 @@ func TestMieruEarlyPacketConnRoundTripAndClose(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("ReadPacket blocked after Close on unused early packet conn")
+	}
+
+	// Write(nil) handshake kick on mieruBoundPacketConn must flush ONLY earlyReq
+	// without emitting a spurious 0-byte UDP datagram; an explicit empty slice
+	// Write([]byte{}) must still emit a real 0-byte UDP datagram.
+	wire := &memoryStreamConn{}
+	bound := newMieruEarlyBoundPacketConn(wire, earlyReq, dest)
+	if !deadline.NeedAdditionalReadDeadline(bound) {
+		t.Fatal("expected NeedAdditionalReadDeadline(mieruBoundPacketConn) == true")
+	}
+	if n, err := bound.Write(nil); err != nil || n != 0 {
+		t.Fatalf("bound.Write(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+	if !bytes.Equal(wire.Bytes(), earlyReq) {
+		t.Fatalf("bound.Write(nil) wrote %x, want only earlyReq %x", wire.Bytes(), earlyReq)
+	}
+	if bound.NeedHandshakeForWrite() {
+		t.Fatal("expected NeedHandshakeForWrite() == false after Write(nil)")
+	}
+	wire.Reset()
+	if n, err := bound.Write([]byte{}); err != nil || n != 0 {
+		t.Fatalf("bound.Write([]byte{}) = (%d, %v), want (0, nil)", n, err)
+	}
+	if wire.Len() == 0 {
+		t.Fatal("expected explicit empty UDP Write([]byte{}) to emit a framed datagram")
 	}
 }
 

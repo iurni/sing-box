@@ -55,10 +55,12 @@ func translateMieruError(err error) error {
 //   - optionally notifies an onClose hook once for outbound stream ref-counting
 type mieruSessionConn struct {
 	net.Conn
-	readDeadline  atomic.Int64 // UnixNano, 0 = none
-	writeDeadline atomic.Int64 // UnixNano, 0 = none
-	closeOnce     sync.Once
-	onClose       func()
+	readDeadlineMu  sync.Mutex
+	readDeadline    time.Time
+	writeDeadlineMu sync.Mutex
+	writeDeadline   time.Time
+	closeOnce       sync.Once
+	onClose         func()
 }
 
 var (
@@ -74,29 +76,29 @@ func newMieruSessionConn(conn net.Conn, onClose func()) *mieruSessionConn {
 }
 
 func (c *mieruSessionConn) Read(p []byte) (int, error) {
-	if rd := c.readDeadline.Load(); rd != 0 {
-		deadline := time.Unix(0, rd)
-		if !time.Now().Before(deadline) {
-			return 0, os.ErrDeadlineExceeded
-		}
-		_ = c.Conn.SetReadDeadline(deadline)
-	} else {
-		_ = c.Conn.SetReadDeadline(time.Time{})
+	c.readDeadlineMu.Lock()
+	deadline := c.readDeadline
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		c.readDeadlineMu.Unlock()
+		return 0, os.ErrDeadlineExceeded
 	}
+	_ = c.Conn.SetReadDeadline(deadline)
+	c.readDeadlineMu.Unlock()
+
 	n, err := c.Conn.Read(p)
 	return n, translateMieruError(err)
 }
 
 func (c *mieruSessionConn) Write(p []byte) (int, error) {
-	if wd := c.writeDeadline.Load(); wd != 0 {
-		deadline := time.Unix(0, wd)
-		if !time.Now().Before(deadline) {
-			return 0, os.ErrDeadlineExceeded
-		}
-		_ = c.Conn.SetWriteDeadline(deadline)
-	} else {
-		_ = c.Conn.SetWriteDeadline(time.Time{})
+	c.writeDeadlineMu.Lock()
+	deadline := c.writeDeadline
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		c.writeDeadlineMu.Unlock()
+		return 0, os.ErrDeadlineExceeded
 	}
+	_ = c.Conn.SetWriteDeadline(deadline)
+	c.writeDeadlineMu.Unlock()
+
 	n, err := c.Conn.Write(p)
 	return n, translateMieruError(err)
 }
@@ -117,40 +119,28 @@ func (c *mieruSessionConn) WriteBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *mieruSessionConn) SetDeadline(t time.Time) error {
-	var ns int64
-	if !t.IsZero() {
-		ns = t.UnixNano()
-		if ns == 0 {
-			ns = 1
-		}
+	errRead := c.SetReadDeadline(t)
+	errWrite := c.SetWriteDeadline(t)
+	if errRead != nil {
+		return errRead
 	}
-	c.readDeadline.Store(ns)
-	c.writeDeadline.Store(ns)
-	return c.Conn.SetDeadline(t)
+	return errWrite
 }
 
 func (c *mieruSessionConn) SetReadDeadline(t time.Time) error {
-	var ns int64
-	if !t.IsZero() {
-		ns = t.UnixNano()
-		if ns == 0 {
-			ns = 1
-		}
-	}
-	c.readDeadline.Store(ns)
-	return c.Conn.SetReadDeadline(t)
+	c.readDeadlineMu.Lock()
+	c.readDeadline = t
+	err := c.Conn.SetReadDeadline(t)
+	c.readDeadlineMu.Unlock()
+	return err
 }
 
 func (c *mieruSessionConn) SetWriteDeadline(t time.Time) error {
-	var ns int64
-	if !t.IsZero() {
-		ns = t.UnixNano()
-		if ns == 0 {
-			ns = 1
-		}
-	}
-	c.writeDeadline.Store(ns)
-	return c.Conn.SetWriteDeadline(t)
+	c.writeDeadlineMu.Lock()
+	c.writeDeadline = t
+	err := c.Conn.SetWriteDeadline(t)
+	c.writeDeadlineMu.Unlock()
+	return err
 }
 
 func (c *mieruSessionConn) Close() error {

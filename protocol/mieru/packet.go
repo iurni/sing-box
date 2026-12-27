@@ -454,6 +454,25 @@ func (c *mieruPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	return len(p), nil
 }
 
+func (c *mieruPacketConn) NeedAdditionalReadDeadline() bool {
+	return true
+}
+
+func (c *mieruPacketConn) ensureEarlyRequestSent() error {
+	if c.earlyReq == nil || c.reqSent.Load() {
+		return c.reqErr
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.reqSent.Load() {
+		return c.reqErr
+	}
+	_, err := c.Conn.Write(c.earlyReq)
+	c.reqErr = err
+	c.reqSent.Store(true)
+	return err
+}
+
 // mieruBoundPacketConn adapts mieruPacketConn to a connected net.Conn / N.ExtendedConn
 // for DialContext("udp", destination) while keeping zero-copy headroom support.
 type mieruBoundPacketConn struct {
@@ -490,6 +509,9 @@ func (c *mieruBoundPacketConn) Read(p []byte) (n int, err error) {
 }
 
 func (c *mieruBoundPacketConn) Write(p []byte) (n int, err error) {
+	if p == nil && c.NeedHandshakeForWrite() {
+		return 0, c.ensureEarlyRequestSent()
+	}
 	return c.mieruPacketConn.WriteTo(p, c.destination)
 }
 
