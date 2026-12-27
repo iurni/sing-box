@@ -47,6 +47,8 @@ func (s *windowsSearcher) FindProcessInfo(ctx context.Context, network string, s
 	return &adapter.ConnectionOwner{ProcessID: pid, ProcessPath: path, UserId: -1}, nil
 }
 
+const initialProcessPathBufLen = 512
+
 func getProcessPath(pid uint32) (string, error) {
 	switch pid {
 	case 0:
@@ -59,9 +61,26 @@ func getProcessPath(pid uint32) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(handle)
+	var stackBuf [initialProcessPathBufLen]uint16
+	size := uint32(len(stackBuf))
+	err = windows.QueryFullProcessImageName(handle, 0, &stackBuf[0], &size)
+	if err == nil {
+		return windows.UTF16ToString(stackBuf[:size]), nil
+	}
+	if err != windows.ERROR_INSUFFICIENT_BUFFER {
+		return "", err
+	}
+	return getLongProcessPath(handle)
+}
+
+// Keep the MAX_LONG_PATH fallback out-of-line so its 64 KiB buffer does not
+// inflate getProcessPath's stack frame on the hot path.
+//
+//go:noinline
+func getLongProcessPath(handle windows.Handle) (string, error) {
 	size := uint32(syscall.MAX_LONG_PATH)
 	buf := make([]uint16, syscall.MAX_LONG_PATH)
-	err = windows.QueryFullProcessImageName(handle, 0, &buf[0], &size)
+	err := windows.QueryFullProcessImageName(handle, 0, &buf[0], &size)
 	if err != nil {
 		return "", err
 	}

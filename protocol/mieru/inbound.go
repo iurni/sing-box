@@ -3,7 +3,6 @@ package mieru
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,11 +13,8 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
 	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
@@ -174,74 +170,7 @@ func (h *Inbound) handleConnection(conn net.Conn, request *mierumodel.Request) {
 }
 
 func (h *Inbound) handleUDP(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) {
-	pc := mierucommon.NewPacketOverStreamTunnel(conn)
-	packetConn := &mieruPacketConn{
-		PacketConn:  pc,
-		destination: metadata.Destination,
-	}
-	h.router.RoutePacketConnectionEx(ctx, packetConn, metadata, nil)
-}
-
-// mieruPacketConn wraps mieru's PacketConn to implement N.PacketConn
-type mieruPacketConn struct {
-	net.PacketConn
-	destination M.Socksaddr
-}
-
-var (
-	_ N.PacketConn     = (*mieruPacketConn)(nil)
-	_ N.FrontHeadroom  = (*mieruPacketConn)(nil)
-	_ N.ReaderOverhead = (*mieruPacketConn)(nil)
-)
-
-func (c *mieruPacketConn) FrontHeadroom() int {
-	return 3 + M.MaxSocksaddrLength
-}
-
-func (c *mieruPacketConn) ReaderOverhead() int {
-	return 3 + M.MaxSocksaddrLength
-}
-
-// ReadPacket parses the SOCKS5 UDP header and returns the destination address.
-func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	n, _, err := c.PacketConn.ReadFrom(buffer.FreeBytes())
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
-	buffer.Truncate(n)
-	if buffer.Len() < 3 {
-		return M.Socksaddr{}, io.ErrShortBuffer
-	}
-
-	// Skip RSV (2 bytes) and FRAG (1 byte).
-	buffer.Advance(3)
-
-	destination, err = M.SocksaddrSerializer.ReadAddrPort(buffer)
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
-	return destination.Unwrap(), nil
-}
-
-// WritePacket writes the SOCKS5 UDP header and the payload.
-func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	destination = destination.Unwrap()
-	if !destination.IsValid() {
-		buffer.Release()
-		return E.New("invalid destination")
-	}
-	headerLen := 3 + M.SocksaddrSerializer.AddrPortLen(destination)
-	buffer = N.ReadWaitOptions{FrontHeadroom: headerLen}.Copy(buffer)
-	defer buffer.Release()
-
-	header := buf.With(buffer.ExtendHeader(headerLen))
-	// RSV (2 bytes) + FRAG (1 byte)
-	common.Must(header.WriteZeroN(3))
-	if err := M.SocksaddrSerializer.WriteAddrPort(header, destination); err != nil {
-		return err
-	}
-	_, err := c.PacketConn.WriteTo(buffer.Bytes(), nil)
-	return err
+	h.router.RoutePacketConnectionEx(ctx, newMieruPacketConn(conn), metadata, nil)
 }
 
 func buildMieruServerConfig(_ context.Context, options option.MieruInboundOptions) (*mieruserver.ServerConfig, []string, error) {

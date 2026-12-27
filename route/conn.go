@@ -96,9 +96,9 @@ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn 
 	element := m.connections.PushBack(conn)
 	m.access.Unlock()
 	return &trackedPacketConn{
-		PacketConn: conn,
-		manager:    m,
-		element:    element,
+		NetPacketConn: bufio.NewPacketConn(conn),
+		manager:       m,
+		element:       element,
 	}
 }
 
@@ -470,8 +470,10 @@ func (c *trackedConn) WriterReplaceable() bool {
 	return true
 }
 
+var _ N.NetPacketConn = (*trackedPacketConn)(nil)
+
 type trackedPacketConn struct {
-	net.PacketConn
+	N.NetPacketConn
 	manager *ConnectionManager
 	element *list.Element[io.Closer]
 }
@@ -480,11 +482,11 @@ func (c *trackedPacketConn) Close() error {
 	c.manager.access.Lock()
 	c.manager.connections.Remove(c.element)
 	c.manager.access.Unlock()
-	return c.PacketConn.Close()
+	return c.NetPacketConn.Close()
 }
 
 func (c *trackedPacketConn) Upstream() any {
-	return bufio.NewPacketConn(c.PacketConn)
+	return c.NetPacketConn
 }
 
 func (c *trackedPacketConn) ReaderReplaceable() bool {

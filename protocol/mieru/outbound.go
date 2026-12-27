@@ -107,10 +107,7 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		return &streamer{
-			PacketConn: mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(streamConn)),
-			Remote:     destination,
-		}, nil
+		return newMieruBoundPacketConn(streamConn, destination), nil
 	default:
 		return nil, os.ErrInvalid
 	}
@@ -129,7 +126,7 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	return mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(streamConn)), nil
+	return newMieruPacketConn(streamConn), nil
 }
 
 func (o *Outbound) Close() error {
@@ -171,7 +168,14 @@ type mieruDialer struct {
 
 func (md mieruDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	addr := M.ParseSocksaddr(address)
-	return md.dialer.DialContext(ctx, network, addr)
+	conn, err := md.dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if N.NetworkName(network) == N.NetworkTCP {
+		return newMieruBufferedConn(conn), nil
+	}
+	return conn, nil
 }
 
 func (md mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr string) (net.PacketConn, error) {
@@ -183,27 +187,6 @@ var (
 	_ mierucommon.Dialer       = (*mieruDialer)(nil)
 	_ mierucommon.PacketDialer = (*mieruDialer)(nil)
 )
-
-// streamer converts a net.PacketConn to a net.Conn.
-type streamer struct {
-	net.PacketConn
-	Remote net.Addr
-}
-
-var _ net.Conn = (*streamer)(nil)
-
-func (s *streamer) Read(b []byte) (n int, err error) {
-	n, _, err = s.PacketConn.ReadFrom(b)
-	return
-}
-
-func (s *streamer) Write(b []byte) (n int, err error) {
-	return s.WriteTo(b, s.Remote)
-}
-
-func (s *streamer) RemoteAddr() net.Addr {
-	return s.Remote
-}
 
 // socksAddrToNetAddrSpec converts a Socksaddr object to NetAddrSpec, and overrides the network.
 func socksAddrToNetAddrSpec(sa M.Socksaddr, network string) (mierumodel.NetAddrSpec, error) {
