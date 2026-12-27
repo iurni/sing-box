@@ -15,6 +15,7 @@ import (
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio/deadline"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -64,8 +65,9 @@ type mieruSessionConn struct {
 }
 
 var (
-	_ N.ExtendedConn          = (*mieruSessionConn)(nil)
-	_ mierucommon.UserContext = (*mieruSessionConn)(nil)
+	_ N.ExtendedConn               = (*mieruSessionConn)(nil)
+	_ deadline.WithoutReadDeadline = (*mieruSessionConn)(nil)
+	_ mierucommon.UserContext      = (*mieruSessionConn)(nil)
 )
 
 func newMieruSessionConn(conn net.Conn, onClose func()) *mieruSessionConn {
@@ -77,12 +79,12 @@ func newMieruSessionConn(conn net.Conn, onClose func()) *mieruSessionConn {
 
 func (c *mieruSessionConn) Read(p []byte) (int, error) {
 	c.readDeadlineMu.Lock()
-	deadline := c.readDeadline
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	dl := c.readDeadline
+	if !dl.IsZero() && !time.Now().Before(dl) {
 		c.readDeadlineMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
-	_ = c.Conn.SetReadDeadline(deadline)
+	_ = c.Conn.SetReadDeadline(dl)
 	c.readDeadlineMu.Unlock()
 
 	n, err := c.Conn.Read(p)
@@ -91,12 +93,12 @@ func (c *mieruSessionConn) Read(p []byte) (int, error) {
 
 func (c *mieruSessionConn) Write(p []byte) (int, error) {
 	c.writeDeadlineMu.Lock()
-	deadline := c.writeDeadline
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	dl := c.writeDeadline
+	if !dl.IsZero() && !time.Now().Before(dl) {
 		c.writeDeadlineMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
-	_ = c.Conn.SetWriteDeadline(deadline)
+	_ = c.Conn.SetWriteDeadline(dl)
 	c.writeDeadlineMu.Unlock()
 
 	n, err := c.Conn.Write(p)
@@ -170,6 +172,13 @@ func (c *mieruSessionConn) ReaderReplaceable() bool {
 
 func (c *mieruSessionConn) WriterReplaceable() bool {
 	return false
+}
+
+// NeedAdditionalReadDeadline reports true because upstream mieru's Session.Read
+// snapshots readDeadline once at call entry and cannot be woken by a concurrent
+// SetReadDeadline/SetDeadline from another goroutine.
+func (c *mieruSessionConn) NeedAdditionalReadDeadline() bool {
+	return true
 }
 
 func encodeSocks5Request(command byte, destination M.Socksaddr) ([]byte, error) {

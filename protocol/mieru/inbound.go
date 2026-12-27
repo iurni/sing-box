@@ -19,9 +19,12 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
 	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
@@ -253,6 +256,25 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 		h.router.RouteConnectionEx(ctx, conn, metadata, nil)
 	case mieruconstant.Socks5UDPAssociateCmd:
 		metadata.UDPTimeout = h.udpTimeout
+		var packetConn N.PacketConn = newMieruPacketConn(conn)
+		if needsFirstPacketDest(destination) {
+			if h.udpTimeout > 0 {
+				_ = conn.SetReadDeadline(time.Now().Add(h.udpTimeout))
+			}
+			firstPacket := buf.NewPacket()
+			firstDest, readErr := packetConn.ReadPacket(firstPacket)
+			if h.udpTimeout > 0 {
+				_ = conn.SetReadDeadline(time.Time{})
+			}
+			if readErr != nil {
+				firstPacket.Release()
+				_ = packetConn.Close()
+				h.logger.DebugContext(ctx, "failed to read first mieru UDP packet: ", readErr)
+				return
+			}
+			metadata.Destination = firstDest
+			packetConn = bufio.NewCachedPacketConn(packetConn, firstPacket, firstDest)
+		}
 		if metadata.User != "" {
 			if metadata.Destination.IsValid() {
 				h.logger.InfoContext(ctx, "[", metadata.User, "] inbound packet connection from ", metadata.Source, " to ", metadata.Destination)
@@ -264,8 +286,15 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 		} else {
 			h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
 		}
-		h.router.RoutePacketConnectionEx(ctx, newMieruPacketConn(conn), metadata, nil)
+		h.router.RoutePacketConnectionEx(ctx, packetConn, metadata, nil)
 	}
+}
+
+func needsFirstPacketDest(destination M.Socksaddr) bool {
+	if !destination.IsValid() || destination.Port == 0 {
+		return true
+	}
+	return destination.IsIP() && destination.Addr.IsUnspecified()
 }
 
 type mieruListenerFactory struct {

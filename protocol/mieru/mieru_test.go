@@ -386,6 +386,15 @@ func TestMieruSessionConnDeadlinesAndTimeoutTranslation(t *testing.T) {
 	if err := eofConn.ReadBuffer(rb); !errors.Is(err, io.EOF) {
 		t.Fatalf("second ReadBuffer err = %v, want io.EOF", err)
 	}
+	// Verify deadline wrapper contract: mieru Session.Read snapshots readDeadline
+	// on entry and cannot be woken by concurrent SetReadDeadline.
+	if !deadline.NeedAdditionalReadDeadline(sc) {
+		t.Fatal("expected deadline.NeedAdditionalReadDeadline(mieruSessionConn) == true")
+	}
+	early := newMieruEarlyConn(sc, []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80})
+	if !deadline.NeedAdditionalReadDeadline(early) {
+		t.Fatal("expected deadline.NeedAdditionalReadDeadline(mieruEarlyConn) == true")
+	}
 	// onClose fires exactly once across multiple Close calls.
 	_ = sc.Close()
 	_ = sc.Close()
@@ -1861,6 +1870,478 @@ func TestMieruInboundCloseIdempotentAndDuplicateStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+type unsupportedDeadlineConn struct {
+	net.Conn
+	deadlineErr error
+	closed      atomic.Bool
+}
+
+func (c *unsupportedDeadlineConn) SetReadDeadline(time.Time) error {
+	return c.deadlineErr
+}
+
+func (c *unsupportedDeadlineConn) SetDeadline(time.Time) error {
+	return c.deadlineErr
+}
+
+func (c *unsupportedDeadlineConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+type ignoredDeadlineConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *ignoredDeadlineConn) SetReadDeadline(time.Time) error { return nil }
+func (c *ignoredDeadlineConn) SetDeadline(time.Time) error     { return nil }
+func (c *ignoredDeadlineConn) NeedAdditionalReadDeadline() bool {
+	return true
+}
+func (c *ignoredDeadlineConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestMieruBufferedConnUnsupportedDeadlineAndTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"os_err_invalid", os.ErrInvalid},
+		{"err_unsupported", errors.ErrUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			detourConn := &unsupportedDeadlineConn{Conn: c1, deadlineErr: tc.err}
+			buffered := newMieruBufferedConn(detourConn)
+
+			if err := buffered.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			go func() {
+				_, _ = c2.Write([]byte("ws-detour-ok"))
+			}()
+			got := make([]byte, len("ws-detour-ok"))
+			if _, err := io.ReadFull(buffered, got); err != nil {
+				t.Fatalf("ReadFull on deadline-less detour: %v", err)
+			}
+			if string(got) != "ws-detour-ok" {
+				t.Fatalf("got %q, want ws-detour-ok", got)
+			}
+
+			// Concurrent SetDeadline(time.Now()) from StreamUnderlay.Close() must close
+			// the underlying deadline-less conn and unblock the in-flight Read.
+			readDone := make(chan error, 1)
+			go func() {
+				_, rErr := buffered.Read(make([]byte, 1))
+				readDone <- rErr
+			}()
+			time.Sleep(15 * time.Millisecond)
+			if err := buffered.SetDeadline(time.Now()); err != nil {
+				t.Fatalf("SetDeadline(now): %v", err)
+			}
+			select {
+			case rErr := <-readDone:
+				if rErr == nil {
+					t.Fatal("expected error from unblocked Read after SetDeadline(now)")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("blocked Read on deadline-less detour did not unblock on SetDeadline(now)")
+			}
+			if !detourConn.closed.Load() {
+				t.Fatal("expected underlying deadline-less conn to be closed on expired SetDeadline")
+			}
+		})
+	}
+
+	t.Run("need_additional_read_deadline_unblocks", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		inner := &ignoredDeadlineConn{Conn: c1}
+		buffered := newMieruBufferedConn(inner)
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, rErr := buffered.Read(make([]byte, 1))
+			readDone <- rErr
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if err := buffered.SetDeadline(time.Now()); err != nil {
+			t.Fatalf("SetDeadline(now): %v", err)
+		}
+		select {
+		case rErr := <-readDone:
+			if rErr == nil {
+				t.Fatal("expected error from unblocked Read")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked Read on NeedAdditionalReadDeadline conn did not unblock")
+		}
+		if !inner.closed.Load() {
+			t.Fatal("expected NeedAdditionalReadDeadline conn to be closed on expired SetDeadline")
+		}
+	})
+
+	t.Run("expired_set_deadline_before_next_read_race", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		detourConn := &unsupportedDeadlineConn{Conn: c1, deadlineErr: os.ErrInvalid}
+		buffered := newMieruBufferedConn(detourConn)
+
+		// Simulate StreamUnderlay.Close() calling SetDeadline(now) right before
+		// readOneSegment() calls SetReadDeadline(future) and Read().
+		if err := buffered.SetDeadline(time.Now()); err != nil {
+			t.Fatalf("SetDeadline(now): %v", err)
+		}
+		if !detourConn.closed.Load() {
+			t.Fatal("expected underlying conn closed immediately on expired SetDeadline")
+		}
+		if err := buffered.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+			t.Fatalf("SetReadDeadline(future): %v", err)
+		}
+		readDone := make(chan error, 1)
+		go func() {
+			_, rErr := buffered.Read(make([]byte, 1))
+			readDone <- rErr
+		}()
+		select {
+		case rErr := <-readDone:
+			if rErr == nil {
+				t.Fatal("expected Read after teardown to fail")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Read hung after SetDeadline(now) raced ahead of SetReadDeadline(future)")
+		}
+	})
+}
+
+func TestMieruPacketConnMidFrameTimeoutResumeAndLongDomain(t *testing.T) {
+	dest1 := M.SocksaddrFrom(netip.MustParseAddr("198.51.100.11"), 53)
+	payload1 := []byte("first-udp-datagram-payload-for-timeout-resume")
+	dest2 := M.ParseSocksaddrHostPort("resume.example.test", 443)
+	payload2 := []byte("second-clean-datagram")
+
+	encodeFrame := func(dest M.Socksaddr, payload []byte) []byte {
+		mem := &memoryStreamConn{}
+		enc := newMieruPacketConn(mem)
+		if _, err := enc.WriteTo(payload, dest); err != nil {
+			t.Fatalf("encode frame: %v", err)
+		}
+		return append([]byte(nil), mem.Bytes()...)
+	}
+	wire1 := encodeFrame(dest1, payload1)
+	wire2 := encodeFrame(dest2, payload2)
+
+	t.Run("direct_buffer_path", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		pc := newMieruPacketConn(c1)
+
+		writeErr := make(chan error, 1)
+		step1 := make(chan struct{})
+		step2 := make(chan struct{})
+		step3 := make(chan struct{})
+		go func() {
+			// 1) Partial header: 2 of 3 bytes.
+			if _, err := c2.Write(wire1[:2]); err != nil {
+				writeErr <- err
+				return
+			}
+			<-step1
+			// 2) Final header byte only (0 body bytes).
+			if _, err := c2.Write(wire1[2:3]); err != nil {
+				writeErr <- err
+				return
+			}
+			<-step2
+			// 3) Partial body: 5 bytes.
+			if _, err := c2.Write(wire1[3:8]); err != nil {
+				writeErr <- err
+				return
+			}
+			<-step3
+			// 4) Rest of frame 1 + all of frame 2.
+			if _, err := c2.Write(wire1[8:]); err != nil {
+				writeErr <- err
+				return
+			}
+			_, err := c2.Write(wire2)
+			writeErr <- err
+		}()
+
+		// Timeout mid-header (2 bytes received).
+		b := buf.NewPacket()
+		defer b.Release()
+		_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, err := pc.ReadPacket(b); !E.IsTimeout(err) {
+			t.Fatalf("mid-header ReadPacket err = %v, want timeout", err)
+		}
+		close(step1)
+
+		// Timeout after full header, 0 body bytes.
+		b.Reset()
+		_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, err := pc.ReadPacket(b); !E.IsTimeout(err) {
+			t.Fatalf("post-header ReadPacket err = %v, want timeout", err)
+		}
+		if pc.partialBody != nil {
+			t.Fatal("expected partialBody == nil when body timed out at 0 bytes")
+		}
+		close(step2)
+
+		// Timeout mid-body (5 body bytes received).
+		b.Reset()
+		_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, err := pc.ReadPacket(b); !E.IsTimeout(err) {
+			t.Fatalf("mid-body ReadPacket err = %v, want timeout", err)
+		}
+		if len(pc.partialBody) != 5 {
+			t.Fatalf("len(partialBody) = %d, want 5", len(pc.partialBody))
+		}
+		close(step3)
+
+		// Resume completes frame 1 cleanly.
+		b.Reset()
+		_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		gotDest1, err := pc.ReadPacket(b)
+		if err != nil {
+			t.Fatalf("resumed ReadPacket(1): %v", err)
+		}
+		if gotDest1 != dest1 || !bytes.Equal(b.Bytes(), payload1) {
+			t.Fatalf("frame 1 got (%v, %q), want (%v, %q)", gotDest1, b.Bytes(), dest1, payload1)
+		}
+
+		// Subsequent frame 2 stays perfectly aligned.
+		b.Reset()
+		gotDest2, err := pc.ReadPacket(b)
+		if err != nil {
+			t.Fatalf("ReadPacket(2): %v", err)
+		}
+		if gotDest2 != dest2 || !bytes.Equal(b.Bytes(), payload2) {
+			t.Fatalf("frame 2 got (%v, %q), want (%v, %q)", gotDest2, b.Bytes(), dest2, payload2)
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("writer: %v", err)
+		}
+	})
+
+	t.Run("tight_buffer_fallback_path", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		pc := newMieruPacketConn(c1)
+		step := make(chan struct{})
+		writeErr := make(chan error, 1)
+		go func() {
+			if _, err := c2.Write(wire1[:9]); err != nil {
+				writeErr <- err
+				return
+			}
+			<-step
+			if _, err := c2.Write(wire1[9:]); err != nil {
+				writeErr <- err
+				return
+			}
+			_, err := c2.Write(wire2)
+			writeErr <- err
+		}()
+
+		// Exact payload-sized buffer forces the tmp-buffer path (totalLen > buffer.FreeLen()).
+		tight := buf.NewSize(len(payload1))
+		defer tight.Release()
+		_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, err := pc.ReadPacket(tight); !E.IsTimeout(err) {
+			t.Fatalf("tight mid-body ReadPacket err = %v, want timeout", err)
+		}
+		close(step)
+
+		tight.Reset()
+		_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		gotDest1, err := pc.ReadPacket(tight)
+		if err != nil {
+			t.Fatalf("tight resumed ReadPacket(1): %v", err)
+		}
+		if gotDest1 != dest1 || !bytes.Equal(tight.Bytes(), payload1) {
+			t.Fatalf("tight frame 1 got (%v, %q), want (%v, %q)", gotDest1, tight.Bytes(), dest1, payload1)
+		}
+
+		b2 := buf.NewPacket()
+		defer b2.Release()
+		gotDest2, err := pc.ReadPacket(b2)
+		if err != nil {
+			t.Fatalf("ReadPacket(2): %v", err)
+		}
+		if gotDest2 != dest2 || !bytes.Equal(b2.Bytes(), payload2) {
+			t.Fatalf("frame 2 got (%v, %q), want (%v, %q)", gotDest2, b2.Bytes(), dest2, payload2)
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("writer: %v", err)
+		}
+	})
+
+	t.Run("fqdn_over_255_rejected", func(t *testing.T) {
+		pc := newMieruPacketConn(&discardStreamConn{})
+		longDest := M.ParseSocksaddrHostPort(string(bytes.Repeat([]byte("a"), 256)), 53)
+
+		b := buf.NewSize(8)
+		_, _ = b.Write([]byte("test"))
+		if err := pc.WritePacket(b, longDest); err == nil {
+			t.Fatal("expected WritePacket to reject FQDN longer than 255 bytes")
+		}
+		if _, err := pc.WriteTo([]byte("test"), longDest); err == nil {
+			t.Fatal("expected WriteTo to reject FQDN longer than 255 bytes")
+		}
+	})
+}
+
+func TestMieruInboundUDPAssociateUnspecifiedDestResolvesFromFirstPacket(t *testing.T) {
+	logger := log.NewNOPFactory().NewLogger("mieru-udp-first-pkt")
+	port := allocFreeLoopbackPort(t, "TCP")
+	router := &recordingRouter{}
+	listenAddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	inRaw, err := NewInbound(context.Background(), router, logger, "mieru-in", option.MieruInboundOptions{
+		ListenOptions: option.ListenOptions{
+			Listen:     &listenAddr,
+			ListenPort: port,
+			ReuseAddr:  true,
+			UDPTimeout: option.UDPTimeoutCompat(2 * time.Second),
+		},
+		Transport: "TCP",
+		Users:     []option.MieruUser{{Name: "alice", Password: "secret-password"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inScope := adapter.NewScope(context.Background(), logger)
+	if err := inScope.Start("inbound/mieru[mieru-in]", inRaw.(*Inbound), adapter.StartStateStart); err != nil {
+		t.Fatal(err)
+	}
+	defer inScope.Close()
+
+	outRaw, err := NewOutbound(context.Background(), nil, logger, "mieru-out", option.MieruOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: port},
+		Transport:     "TCP",
+		UserName:      "alice",
+		Password:      "secret-password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := outRaw.(*Outbound)
+	defer out.Close()
+
+	dialRawSession := func(t *testing.T) (net.Conn, func()) {
+		t.Helper()
+		inst, endDial, err := out.acquireMux()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := inst.mux.DialContext(context.Background())
+		endDial()
+		if err != nil {
+			out.releaseStream(inst, false)
+			t.Fatal(err)
+		}
+		return newMieruSessionConn(s, func() { out.releaseStream(inst, false) }), func() { _ = s.Close() }
+	}
+
+	cases := []struct {
+		name      string
+		assocDest M.Socksaddr
+		firstDest M.Socksaddr
+		payload   string
+	}{
+		{
+			name:      "ipv4_unspecified",
+			assocDest: M.SocksaddrFrom(netip.IPv4Unspecified(), 0),
+			firstDest: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.77"), 53),
+			payload:   "first-packet-v4",
+		},
+		{
+			name:      "ipv6_unspecified",
+			assocDest: M.SocksaddrFrom(netip.IPv6Unspecified(), 0),
+			firstDest: M.SocksaddrFrom(netip.MustParseAddr("2001:db8::53"), 5353),
+			payload:   "first-packet-v6",
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, cleanup := dialRawSession(t)
+			defer cleanup()
+			defer conn.Close()
+
+			req, err := encodeSocks5Request(mieruconstant.Socks5UDPAssociateCmd, tc.assocDest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := doStandardHandshake(context.Background(), conn, req); err != nil {
+				t.Fatalf("UDP ASSOCIATE handshake: %v", err)
+			}
+			pc := newMieruPacketConn(conn)
+			_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := pc.WriteTo([]byte(tc.payload), tc.firstDest.UDPAddr()); err != nil {
+				t.Fatalf("WriteTo: %v", err)
+			}
+			recv := make([]byte, 128)
+			n, from, err := pc.ReadFrom(recv)
+			if err != nil {
+				t.Fatalf("ReadFrom: %v", err)
+			}
+			if string(recv[:n]) != tc.payload || M.SocksaddrFromNet(from).Unwrap() != tc.firstDest {
+				t.Fatalf("echo got (%q, %v), want (%q, %v)", recv[:n], from, tc.payload, tc.firstDest)
+			}
+
+			router.mu.Lock()
+			if len(router.udpMetas) != i+1 {
+				router.mu.Unlock()
+				t.Fatalf("len(router.udpMetas) = %d, want %d", len(router.udpMetas), i+1)
+			}
+			gotMeta := router.udpMetas[i]
+			router.mu.Unlock()
+			if gotMeta.Destination != tc.firstDest {
+				t.Fatalf("metadata.Destination = %v, want %v", gotMeta.Destination, tc.firstDest)
+			}
+		})
+	}
+
+	// Closing a 0.0.0.0:0 UDP ASSOCIATE session before sending any UDP datagram
+	// must exit cleanly without routing an invalid/unspecified destination.
+	t.Run("close_before_first_packet", func(t *testing.T) {
+		conn, cleanup := dialRawSession(t)
+		defer cleanup()
+
+		req, err := encodeSocks5Request(mieruconstant.Socks5UDPAssociateCmd, M.SocksaddrFrom(netip.IPv4Unspecified(), 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := doStandardHandshake(context.Background(), conn, req); err != nil {
+			t.Fatalf("UDP ASSOCIATE handshake: %v", err)
+		}
+		_ = conn.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		router.mu.Lock()
+		gotCount := len(router.udpMetas)
+		router.mu.Unlock()
+		if gotCount != len(cases) {
+			t.Fatalf("len(router.udpMetas) = %d after closed empty UDP session, want %d", gotCount, len(cases))
+		}
+	})
 }
 
 type discardStreamConn struct{}
