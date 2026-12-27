@@ -321,7 +321,10 @@ func TestPEValidation(t *testing.T) {
 func TestValidateCustomOutbounds(t *testing.T) {
 	baidu := "github.com/sagernet/sing-box/protocol/baidu.NewOutbound"
 	mieru := "github.com/sagernet/sing-box/protocol/mieru.NewOutbound"
-	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru)); err != nil {
+	tsubasaOut := "github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound"
+	tsubasaIn := "github.com/sagernet/sing-box/protocol/tsubasa.NewInbound"
+	all := []byte(baidu + "\x00" + mieru + "\x00" + tsubasaOut + "\x00" + tsubasaIn)
+	if err := ValidateCustomOutbounds(all); err != nil {
 		t.Fatalf("expected valid daemon symbols, got %v", err)
 	}
 	if err := ValidateCustomOutbounds([]byte(baidu)); err == nil || !strings.Contains(err.Error(), "missing the mieru outbound") {
@@ -329,6 +332,12 @@ func TestValidateCustomOutbounds(t *testing.T) {
 	}
 	if err := ValidateCustomOutbounds([]byte(mieru)); err == nil || !strings.Contains(err.Error(), "missing the baidu outbound") {
 		t.Fatalf("expected missing baidu error, got %v", err)
+	}
+	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru)); err == nil || !strings.Contains(err.Error(), "missing the tsubasa outbound") {
+		t.Fatalf("expected missing tsubasa outbound error, got %v", err)
+	}
+	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru + "\x00" + tsubasaOut)); err == nil || !strings.Contains(err.Error(), "missing the tsubasa inbound") {
+		t.Fatalf("expected missing tsubasa inbound error, got %v", err)
 	}
 }
 

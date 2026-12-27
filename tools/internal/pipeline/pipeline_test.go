@@ -122,14 +122,14 @@ func (f *pipelineFixture) packages(t *testing.T) *fixturePackages {
 	windows := BuilderReceipt{
 		Schema: 1, Success: true, Head: f.head, Tree: f.tree, UpstreamTag: "v1.0.0",
 		Version: version, AppSource: desktopCommit, Target: "windows/amd64-gui",
-		SignerSHA256: winFP, CoreContainsBaidu: true, CoreContainsMieru: true,
+		SignerSHA256: winFP, CoreContainsBaidu: true, CoreContainsMieru: true, CoreContainsTsubasa: true,
 		Checks:    append([]string(nil), WindowsChecks...),
 		Artifacts: makeArtifacts(t, winDir, []string{"SFW-" + version + "-x64.exe"}),
 	}
 	android := BuilderReceipt{
 		Schema: 1, Success: true, Head: f.head, Tree: f.tree, UpstreamTag: "v1.0.0",
 		Version: version, VersionCode: 1800000000, AppSource: androidCommit, Target: "android/arm64-v8a",
-		SignerSHA256: andFP, CoreContainsBaidu: true, CoreContainsMieru: true, GoVersion: "1.26.8",
+		SignerSHA256: andFP, CoreContainsBaidu: true, CoreContainsMieru: true, CoreContainsTsubasa: true, GoVersion: "1.26.8",
 		Checks:    append([]string(nil), AndroidChecks...),
 		Artifacts: makeArtifacts(t, andDir, []string{"SFA-Baidu-" + version + "-arm64-v8a.apk", "SFA-version-metadata.json"}),
 	}
@@ -162,6 +162,15 @@ func TestRejectsClientWithoutMieru(t *testing.T) {
 	_ = executil.WriteJSON(filepath.Join(p.opts.AndroidDirectory, "ANDROID-VALIDATION.json"), p.android, 0o644)
 	_, err := CollectRelease(p.opts)
 	assertErrContains(t, err, "must contain the mieru protocol")
+}
+
+func TestRejectsClientWithoutTsubasa(t *testing.T) {
+	f := newPipelineFixture(t)
+	p := f.packages(t)
+	p.windows.CoreContainsTsubasa = false
+	_ = executil.WriteJSON(filepath.Join(p.opts.WindowsDirectory, "WINDOWS-VALIDATION.json"), p.windows, 0o644)
+	_, err := CollectRelease(p.opts)
+	assertErrContains(t, err, "must contain the tsubasa protocol")
 }
 
 func TestFullCandidateBundleImport(t *testing.T) {

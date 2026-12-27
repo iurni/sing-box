@@ -1,0 +1,38 @@
+{
+  "log": { "level": "warn" },
+  "inbounds": [
+    {
+      "type": "tsubasa",
+      "tag": "tsubasa-in-smoke",
+      "listen": "127.0.0.1",
+      "listen_port": 15300,
+      "password": "ci-dummy-password",
+      "users": [
+        {
+          "name": "ci-user",
+          "password": "ci-user-password"
+        }
+      ],
+      "fec": {
+        "enabled": true,
+        "harq": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "tsubasa",
+      "tag": "tsubasa-out-smoke",
+      "server": "127.0.0.1",
+      "server_port": 15300,
+      "password": "ci-dummy-password",
+      "obfs": true,
+      "paths": 2,
+      "fec": {
+        "enabled": true,
+        "harq": true
+      }
+    }
+  ],
+  "route": { "final": "tsubasa-out-smoke" }
+}

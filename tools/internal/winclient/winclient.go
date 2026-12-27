@@ -83,24 +83,25 @@ type artifactEntry struct {
 }
 
 type validationReceipt struct {
-	Schema             int               `json:"schema"`
-	Success            bool              `json:"success"`
-	Head               string            `json:"head"`
-	Tree               string            `json:"tree"`
-	UpstreamTag        string            `json:"upstreamTag"`
-	AppSource          string            `json:"appSource"`
-	DashboardSource    string            `json:"dashboardSource"`
-	Generated          []GeneratedRecord `json:"generated"`
-	Version            string            `json:"version"`
-	Target             string            `json:"target"`
-	Checks             []string          `json:"checks"`
-	SignerSHA256       string            `json:"signerSHA256"`
-	CoreContainsBaidu  bool              `json:"coreContainsBaidu"`
-	CoreContainsMieru  bool              `json:"coreContainsMieru"`
-	ApplicationMachine string            `json:"applicationMachine"`
-	DaemonSHA256       string            `json:"daemonSHA256"`
-	Patches            []PatchRecord     `json:"patches"`
-	Artifacts          []artifactEntry   `json:"artifacts"`
+	Schema              int               `json:"schema"`
+	Success             bool              `json:"success"`
+	Head                string            `json:"head"`
+	Tree                string            `json:"tree"`
+	UpstreamTag         string            `json:"upstreamTag"`
+	AppSource           string            `json:"appSource"`
+	DashboardSource     string            `json:"dashboardSource"`
+	Generated           []GeneratedRecord `json:"generated"`
+	Version             string            `json:"version"`
+	Target              string            `json:"target"`
+	Checks              []string          `json:"checks"`
+	SignerSHA256        string            `json:"signerSHA256"`
+	CoreContainsBaidu   bool              `json:"coreContainsBaidu"`
+	CoreContainsMieru   bool              `json:"coreContainsMieru"`
+	CoreContainsTsubasa bool              `json:"coreContainsTsubasa"`
+	ApplicationMachine  string            `json:"applicationMachine"`
+	DaemonSHA256        string            `json:"daemonSHA256"`
+	Patches             []PatchRecord     `json:"patches"`
+	Artifacts           []artifactEntry   `json:"artifacts"`
 }
 
 var (
@@ -1134,10 +1135,13 @@ export interface DesktopProfilePatch {
 }
 
 func ValidateCustomOutbounds(data []byte) error {
-	for _, name := range []string{"baidu", "mieru"} {
+	for _, name := range []string{"baidu", "mieru", "tsubasa"} {
 		if !bytes.Contains(data, []byte("github.com/sagernet/sing-box/protocol/"+name+".NewOutbound")) {
 			return fmt.Errorf("Packaged daemon is missing the %s outbound.", name)
 		}
+	}
+	if !bytes.Contains(data, []byte("github.com/sagernet/sing-box/protocol/tsubasa.NewInbound")) {
+		return errors.New("Packaged daemon is missing the tsubasa inbound.")
 	}
 	return nil
 }
@@ -1767,24 +1771,25 @@ func verify(root string) error {
 		return err
 	}
 	receipt := validationReceipt{
-		Schema:             1,
-		Success:            true,
-		Head:               state.Head,
-		Tree:               state.Tree,
-		UpstreamTag:        state.UpstreamTag,
-		AppSource:          state.AppSource,
-		DashboardSource:    state.DashboardSource,
-		Generated:          state.Generated,
-		Version:            state.Version,
-		Target:             "windows/amd64-gui",
-		Checks:             Checks,
-		SignerSHA256:       signatures.SignerSHA256,
-		CoreContainsBaidu:  true,
-		CoreContainsMieru:  true,
-		ApplicationMachine: "amd64",
-		DaemonSHA256:       executil.SHA256Bytes(daemonBytes),
-		Patches:            state.Patches,
-		Artifacts:          []artifactEntry{artifact},
+		Schema:              1,
+		Success:             true,
+		Head:                state.Head,
+		Tree:                state.Tree,
+		UpstreamTag:         state.UpstreamTag,
+		AppSource:           state.AppSource,
+		DashboardSource:     state.DashboardSource,
+		Generated:           state.Generated,
+		Version:             state.Version,
+		Target:              "windows/amd64-gui",
+		Checks:              Checks,
+		SignerSHA256:        signatures.SignerSHA256,
+		CoreContainsBaidu:   true,
+		CoreContainsMieru:   true,
+		CoreContainsTsubasa: true,
+		ApplicationMachine:  "amd64",
+		DaemonSHA256:        executil.SHA256Bytes(daemonBytes),
+		Patches:             state.Patches,
+		Artifacts:           []artifactEntry{artifact},
 	}
 	if err := executil.WriteJSON(filepath.Join(destination, "WINDOWS-VALIDATION.json"), receipt, 0o644); err != nil {
 		return err

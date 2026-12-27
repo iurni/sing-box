@@ -1,0 +1,304 @@
+package tsubasa
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/common/listener"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/third_party/tsubasa/relay"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+var _ adapter.Lifecycle = (*Inbound)(nil)
+
+func RegisterInbound(registry *inbound.Registry) {
+	inbound.Register(registry, C.TypeTsubasa, NewInbound)
+}
+
+type Inbound struct {
+	inbound.Adapter
+	ctx           context.Context
+	router        adapter.Router
+	logger        log.ContextLogger
+	listener      *listener.Listener
+	listenOptions option.ListenOptions
+	listenPortEnd uint16
+	cfg           relay.Config
+
+	mu      sync.Mutex
+	wire    relay.PacketWire
+	ownWire bool
+	server  *relay.Server
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaInboundOptions) (adapter.Inbound, error) {
+	if options.Password == "" && len(options.Users) == 0 {
+		return nil, E.New("tsubasa inbound requires password or users")
+	}
+	if options.ListenPortEnd != 0 {
+		if options.ListenPort == 0 {
+			return nil, E.New("listen_port must be set when listen_port_end is specified")
+		}
+		if options.ListenPortEnd < options.ListenPort {
+			return nil, E.New("listen_port_end must be greater than or equal to listen_port")
+		}
+	}
+
+	cfg, err := buildCommonRelayConfig(commonConfigParams{
+		transport:        options.Transport,
+		obfs:             options.Obfs,
+		obfsPrefix:       options.ObfsPrefix,
+		lookTarget:       options.LookTarget,
+		mtu:              options.MTU,
+		window:           options.Window,
+		policy:           options.Policy,
+		fec:              options.FEC,
+		cc:               options.CC,
+		maxRate:          options.MaxRate,
+		noTailRepair:     options.NoTailRepair,
+		streamWindow:     options.StreamWindow,
+		connWindow:       options.ConnWindow,
+		streamSendBuffer: options.StreamSendBuffer,
+		reorder:          options.Reorder,
+		reorderHold:      time.Duration(options.ReorderHold),
+		reorderDepth:     options.ReorderDepth,
+		logger:           logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cfg.Workers = options.Workers
+	cfg.Idle = time.Duration(options.IdleTimeout)
+	cfg.Streams = true
+
+	if options.Password != "" {
+		psk, err := derivePSK(options.Password)
+		if err != nil {
+			return nil, err
+		}
+		cfg.PSK = psk
+	}
+	if len(options.Users) > 0 {
+		peers := make([]relay.Peer, 0, len(options.Users))
+		for i, u := range options.Users {
+			if u.Name == "" {
+				return nil, E.New("tsubasa inbound user[", i, "] name is empty")
+			}
+			psk, err := derivePSK(u.Password)
+			if err != nil {
+				return nil, E.Cause(err, "tsubasa inbound user ", u.Name)
+			}
+			peers = append(peers, relay.Peer{
+				Name:        u.Name,
+				PSK:         psk,
+				StreamsOnly: true,
+			})
+		}
+		cfg.Peers = peers
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, E.Cause(err, "invalid tsubasa inbound config")
+	}
+
+	useRelayWire := cfg.Transport != "udp" || options.ListenPortEnd != 0 || options.Workers > 1
+	if useRelayWire && options.ListenPort == 0 {
+		return nil, E.New("listen_port must be set for transport=", cfg.Transport, ", port ranges, or workers > 1")
+	}
+
+	return &Inbound{
+		Adapter:       inbound.NewAdapter(C.TypeTsubasa, tag),
+		ctx:           ctx,
+		router:        router,
+		logger:        logger,
+		listenOptions: options.ListenOptions,
+		listenPortEnd: options.ListenPortEnd,
+		cfg:           cfg,
+		listener: listener.New(listener.Options{
+			Context: ctx,
+			Logger:  logger,
+			Listen:  options.ListenOptions,
+		}),
+	}, nil
+}
+
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var (
+		wire    relay.PacketWire
+		ownWire bool
+		err     error
+	)
+	useRelayWire := h.cfg.Transport != "udp" || h.listenPortEnd != 0 || h.cfg.Workers > 1
+	if !useRelayWire {
+		packetConn, listenErr := h.listener.ListenUDP()
+		if listenErr != nil {
+			return listenErr
+		}
+		udpConn, ok := packetConn.(*net.UDPConn)
+		if !ok {
+			_ = h.listener.Close()
+			return E.New("unexpected UDP listener type: ", packetConn)
+		}
+		relay.PrepareUDPConn(udpConn)
+		wire = udpConn
+	} else {
+		listenAddr := formatInboundListenAddr(h.listenOptions.Listen, h.listenOptions.ListenPort, h.listenPortEnd)
+		wire, err = relay.ListenWire(listenAddr, h.cfg.Transport, h.cfg.Workers > 1)
+		if err != nil {
+			return E.Cause(err, "listen tsubasa wire on ", listenAddr)
+		}
+		ownWire = true
+	}
+
+	cfg := h.cfg
+	cfg.OnTCPStream = h.handleTCPStream
+	cfg.OnUDPStream = h.handleUDPStream
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	server := relay.NewStreamServer(wire, cfg)
+	done := make(chan struct{})
+
+	h.wire = wire
+	h.ownWire = ownWire
+	h.server = server
+	h.cancel = cancel
+	h.done = done
+
+	scope.Add(h.Close)
+
+	go func() {
+		defer close(done)
+		if runErr := server.Run(runCtx); runErr != nil && runCtx.Err() == nil {
+			h.logger.Error("tsubasa server stopped with error: ", runErr)
+		}
+	}()
+
+	h.logger.Info("tsubasa server started at ", wire.LocalAddr())
+	return nil
+}
+
+func (h *Inbound) Close() error {
+	h.mu.Lock()
+	cancel := h.cancel
+	wire := h.wire
+	ownWire := h.ownWire
+	done := h.done
+	h.cancel = nil
+	h.wire = nil
+	h.server = nil
+	h.done = nil
+	h.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	var err error
+	if ownWire && wire != nil {
+		err = wire.Close()
+	} else if wire != nil {
+		err = h.listener.Close()
+	}
+	return err
+}
+
+// LocalAddr returns the active listening address once started, or nil if stopped.
+func (h *Inbound) LocalAddr() net.Addr {
+	h.mu.Lock()
+	wire := h.wire
+	h.mu.Unlock()
+	if wire == nil {
+		return nil
+	}
+	return wire.LocalAddr()
+}
+
+func (h *Inbound) handleTCPStream(_ context.Context, conn net.Conn, peer netip.AddrPort, user, target string) {
+	ctx := log.ContextWithNewID(h.ctx)
+	destination := M.ParseSocksaddr(target)
+	if !destination.IsValid() {
+		_ = conn.Close()
+		h.logger.DebugContext(ctx, "invalid tsubasa TCP target: ", target)
+		return
+	}
+	metadata := h.buildMetadata(peer, user, destination)
+	if metadata.User != "" {
+		h.logger.InfoContext(ctx, "[", metadata.User, "] inbound connection from ", metadata.Source, " to ", metadata.Destination)
+	} else {
+		h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source, " to ", metadata.Destination)
+	}
+	h.router.RouteConnectionEx(ctx, newStreamConn(conn, metadata.Source), metadata, nil)
+}
+
+func (h *Inbound) handleUDPStream(_ context.Context, flow relay.DatagramFlow, peer netip.AddrPort, user, target string) {
+	ctx := log.ContextWithNewID(h.ctx)
+	destination := M.ParseSocksaddr(target)
+	if !destination.IsValid() {
+		_ = flow.Close()
+		h.logger.DebugContext(ctx, "invalid tsubasa UDP target: ", target)
+		return
+	}
+	metadata := h.buildMetadata(peer, user, destination)
+	if metadata.User != "" {
+		h.logger.InfoContext(ctx, "[", metadata.User, "] inbound packet connection from ", metadata.Source, " to ", metadata.Destination)
+	} else {
+		h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source, " to ", metadata.Destination)
+	}
+	h.router.RoutePacketConnectionEx(ctx, newInboundPacketConn(flow, destination), metadata, nil)
+}
+
+func (h *Inbound) buildMetadata(peer netip.AddrPort, user string, destination M.Socksaddr) adapter.InboundContext {
+	var metadata adapter.InboundContext
+	metadata.Inbound = h.Tag()
+	metadata.InboundType = h.Type()
+	//nolint:staticcheck
+	metadata.InboundDetour = h.listenOptions.Detour
+	if addr := h.LocalAddr(); addr != nil {
+		//nolint:staticcheck
+		metadata.OriginDestination = M.SocksaddrFromNet(addr)
+	}
+	if peer.IsValid() {
+		metadata.Source = M.SocksaddrFromNetIP(peer)
+	}
+	metadata.Destination = destination
+	metadata.User = user
+	return metadata
+}
+
+func formatInboundListenAddr(listen *badoption.Addr, port, portEnd uint16) string {
+	var host string
+	if listen != nil {
+		addr := netip.Addr(*listen).Unmap()
+		if addr.IsValid() && !addr.IsUnspecified() {
+			host = addr.String()
+		}
+	}
+	portSpec := strconv.Itoa(int(port))
+	if portEnd > port {
+		portSpec += "-" + strconv.Itoa(int(portEnd))
+	}
+	if host == "" {
+		return ":" + portSpec
+	}
+	return net.JoinHostPort(host, portSpec)
+}

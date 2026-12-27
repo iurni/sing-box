@@ -11,7 +11,10 @@ on:
       - 'clients/**'
       - '.gitmodules'
       - 'tools/**'
+      - 'third_party/**'
       - '.github/baidu-*'
+      - '.github/mieru-*'
+      - '.github/tsubasa-*'
       - '.github/workflows/baidu-*.yml'
   pull_request:
     branches: [custom]

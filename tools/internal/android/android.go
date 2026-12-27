@@ -80,6 +80,7 @@ type validationReceipt struct {
 	SignerSHA256        string          `json:"signerSHA256"`
 	CoreContainsBaidu   bool            `json:"coreContainsBaidu"`
 	CoreContainsMieru   bool            `json:"coreContainsMieru"`
+	CoreContainsTsubasa bool            `json:"coreContainsTsubasa"`
 	LibrarySHA256       string          `json:"librarySha256"`
 	APKLibboxSHA256     string          `json:"apkLibboxSha256"`
 	BuildTags           []string        `json:"buildTags"`
@@ -1096,6 +1097,10 @@ func ValidateNativeCore(native []byte, version string) error {
 	if !bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/mieru.NewOutbound")) {
 		return errors.New("The APK libbox does not contain the custom mieru outbound.")
 	}
+	if !bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound")) ||
+		!bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/tsubasa.NewInbound")) {
+		return errors.New("The APK libbox does not contain the custom tsubasa protocol.")
+	}
 	return nil
 }
 
@@ -1702,6 +1707,7 @@ func Run(args []string) error {
 		SignerSHA256:        certificate,
 		CoreContainsBaidu:   true,
 		CoreContainsMieru:   true,
+		CoreContainsTsubasa: true,
 		LibrarySHA256:       libraryHash,
 		APKLibboxSHA256:     nativeHash,
 		BuildTags:           tags,

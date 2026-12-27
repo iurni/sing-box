@@ -54,22 +54,23 @@ type CandidateMetadata struct {
 
 // BuilderReceipt captures common and platform-specific fields from builder VALIDATION JSON files.
 type BuilderReceipt struct {
-	Schema            int            `json:"schema"`
-	Success           bool           `json:"success"`
-	Head              string         `json:"head"`
-	Tree              string         `json:"tree"`
-	UpstreamTag       string         `json:"upstreamTag"`
-	Version           string         `json:"version"`
-	VersionCode       int64          `json:"versionCode,omitempty"`
-	AppSource         string         `json:"appSource,omitempty"`
-	Target            string         `json:"target,omitempty"`
-	Targets           []string       `json:"targets,omitempty"`
-	Checks            []string       `json:"checks"`
-	SignerSHA256      string         `json:"signerSHA256,omitempty"`
-	CoreContainsBaidu bool           `json:"coreContainsBaidu,omitempty"`
-	CoreContainsMieru bool           `json:"coreContainsMieru,omitempty"`
-	GoVersion         string         `json:"goVersion,omitempty"`
-	Artifacts         []ArtifactItem `json:"artifacts"`
+	Schema              int            `json:"schema"`
+	Success             bool           `json:"success"`
+	Head                string         `json:"head"`
+	Tree                string         `json:"tree"`
+	UpstreamTag         string         `json:"upstreamTag"`
+	Version             string         `json:"version"`
+	VersionCode         int64          `json:"versionCode,omitempty"`
+	AppSource           string         `json:"appSource,omitempty"`
+	Target              string         `json:"target,omitempty"`
+	Targets             []string       `json:"targets,omitempty"`
+	Checks              []string       `json:"checks"`
+	SignerSHA256        string         `json:"signerSHA256,omitempty"`
+	CoreContainsBaidu   bool           `json:"coreContainsBaidu,omitempty"`
+	CoreContainsMieru   bool           `json:"coreContainsMieru,omitempty"`
+	CoreContainsTsubasa bool           `json:"coreContainsTsubasa,omitempty"`
+	GoVersion           string         `json:"goVersion,omitempty"`
+	Artifacts           []ArtifactItem `json:"artifacts"`
 }
 
 // ReleaseReceipt is the schema-2 combined verification receipt.
@@ -533,6 +534,9 @@ func CollectRelease(opts CollectOptions) (ReleaseReceipt, error) {
 		}
 		if !g.receipt.CoreContainsMieru {
 			return ReleaseReceipt{}, errors.New("The client must contain the mieru protocol.")
+		}
+		if !g.receipt.CoreContainsTsubasa {
+			return ReleaseReceipt{}, errors.New("The client must contain the tsubasa protocol.")
 		}
 		if !hex64Pattern.MatchString(g.fingerprint) {
 			return ReleaseReceipt{}, errors.New("Pinned signing certificate fingerprint is required.")

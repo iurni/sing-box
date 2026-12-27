@@ -269,6 +269,12 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 	return defaultDialer, nil
 }
 
+// ControlFunc returns the socket control callback configured on this dialer
+// (bind_interface, routing_mark, Android VpnService.protect, auto_detect_interface, etc.).
+func (d *DefaultDialer) ControlFunc() control.Func {
+	return d.udpDialer4.Control
+}
+
 func setMarkWrapper(networkManager adapter.NetworkManager, mark uint32, isDefault bool) control.Func {
 	if networkManager == nil {
 		return control.RoutingMark(mark)

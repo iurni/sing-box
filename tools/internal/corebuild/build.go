@@ -246,6 +246,11 @@ func Run(cwd string) error {
 	}, goHost, true); err != nil {
 		return err
 	}
+	if _, err := executil.Run(cwd, "go", []string{
+		"test", "-race", "-count=1", "-timeout=5m", "-tags", tags, "-ldflags", sharedFlags, "./protocol/tsubasa",
+	}, goHost, true); err != nil {
+		return err
+	}
 
 	goVer, err := executil.Run(cwd, "go", []string{"version"}, nil, false)
 	if err != nil {
@@ -293,14 +298,26 @@ func Run(cwd string) error {
 			if _, err := executil.Run(cwd, binPath, []string{"check", "-c", ".github/mieru-smoke.json"}, nil, true); err != nil {
 				return err
 			}
+			if _, err := executil.Run(cwd, binPath, []string{"check", "-c", ".github/tsubasa-smoke.json"}, nil, true); err != nil {
+				return err
+			}
 			if err := e2e.RunBaidu(binPath); err != nil {
 				return err
 			}
 			if err := e2e.RunMieru(binPath); err != nil {
 				return err
 			}
+			if err := e2e.RunTsubasa(binPath); err != nil {
+				return err
+			}
 		}
 		if err := executil.CopyFile(filepath.Join(cwd, "LICENSE"), filepath.Join(dirPath, "LICENSE")); err != nil {
+			return err
+		}
+		if err := executil.CopyFile(filepath.Join(cwd, "third_party/tsubasa/LICENSE"), filepath.Join(dirPath, "LICENSE-tsubasa")); err != nil {
+			return err
+		}
+		if err := executil.CopyFile(filepath.Join(cwd, "third_party/tsubasa/NOTICE"), filepath.Join(dirPath, "NOTICE-tsubasa")); err != nil {
 			return err
 		}
 		if err := executil.WriteJSON(filepath.Join(dirPath, "BUILD-INFO.json"), buildInfo{
@@ -313,7 +330,7 @@ func Run(cwd string) error {
 			GOARCH:        target.goarch,
 			CGOEnabled:    false,
 			BuildTags:     strings.Split(tags, ","),
-			Description:   "Custom Baidu TCP outbound; source-built, no credentials included.",
+			Description:   "Custom Baidu / mieru / tsubasa build; source-built, no credentials included.",
 		}, 0o644); err != nil {
 			return err
 		}

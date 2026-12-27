@@ -387,6 +387,6 @@ jobs:
           printf '\n<!-- android-version-code: %s -->\n' "$ANDROID_VERSION_CODE" >> "$RUNNER_TEMP/release-notes.md"
           gh release create "${UPSTREAM_TAG}-baidu.${GITHUB_RUN_ID}" dist/baidu-public/* \
             --target "$EXPECTED_HEAD" \
-            --title "sing-box ${UPSTREAM_TAG} · Baidu / mieru" \
+            --title "sing-box ${UPSTREAM_TAG} · Baidu / mieru / tsubasa" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest

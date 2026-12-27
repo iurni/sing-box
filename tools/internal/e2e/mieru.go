@@ -309,16 +309,18 @@ func RunMieru(binaryPath string) error {
 	return nil
 }
 
-// RunCLI executes `e2e <baidu|mieru> <compiled-sing-box>`.
+// RunCLI executes `e2e <baidu|mieru|tsubasa> <compiled-sing-box>`.
 func RunCLI(args []string) error {
 	if len(args) != 2 {
-		return errors.New("Usage: baiductl e2e <baidu|mieru> <compiled-sing-box>")
+		return errors.New("Usage: baiductl e2e <baidu|mieru|tsubasa> <compiled-sing-box>")
 	}
 	switch args[0] {
 	case "baidu":
 		return RunBaidu(args[1])
 	case "mieru":
 		return RunMieru(args[1])
+	case "tsubasa":
+		return RunTsubasa(args[1])
 	default:
 		return fmt.Errorf("Unknown e2e suite: %s", args[0])
 	}

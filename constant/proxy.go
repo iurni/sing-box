@@ -12,6 +12,7 @@ const (
 	TypeHTTP               = "http"
 	TypeBaidu              = "baidu"
 	TypeMieru              = "mieru"
+	TypeTsubasa            = "tsubasa"
 	TypeMixed              = "mixed"
 	TypeShadowsocks        = "shadowsocks"
 	TypeSnell              = "snell"
@@ -74,6 +75,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "HTTP"
 	case TypeMieru:
 		return "mieru"
+	case TypeTsubasa:
+		return "Tsubasa"
 	case TypeBaidu:
 		return "Baidu"
 	case TypeMixed:

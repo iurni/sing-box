@@ -360,7 +360,7 @@ func TestValidateNativeCore(t *testing.T) {
 	header := make([]byte, 64)
 	copy(header, []byte{0x7f, 0x45, 0x4c, 0x46, 2, 1})
 	binary.LittleEndian.PutUint16(header[18:20], 183)
-	native := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00v1.14.3-baidu.1234")...)
+	native := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound\x00github.com/sagernet/sing-box/protocol/tsubasa.NewInbound\x00v1.14.3-baidu.1234")...)
 	if err := ValidateNativeCore(native, "1.14.3-baidu.1234"); err != nil {
 		t.Fatalf("expected valid native core, got %v", err)
 	}
@@ -378,6 +378,10 @@ func TestValidateNativeCore(t *testing.T) {
 	withoutMieru := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00v1.14.3-baidu.1234")...)
 	if err := ValidateNativeCore(withoutMieru, "1.14.3-baidu.1234"); err == nil || !strings.Contains(err.Error(), "mieru outbound") {
 		t.Fatalf("expected mieru error, got %v", err)
+	}
+	withoutTsubasa := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00v1.14.3-baidu.1234")...)
+	if err := ValidateNativeCore(withoutTsubasa, "1.14.3-baidu.1234"); err == nil || !strings.Contains(err.Error(), "tsubasa protocol") {
+		t.Fatalf("expected tsubasa error, got %v", err)
 	}
 }
 
