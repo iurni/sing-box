@@ -35,6 +35,7 @@ type Inbound struct {
 	listener      *listener.Listener
 	listenOptions option.ListenOptions
 	listenPortEnd uint16
+	udpTimeout    time.Duration
 	cfg           relay.Config
 
 	mu      sync.Mutex
@@ -56,6 +57,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if options.ListenPortEnd < options.ListenPort {
 			return nil, E.New("listen_port_end must be greater than or equal to listen_port")
 		}
+	}
+	udpTimeout := time.Duration(options.UDPTimeout)
+	if udpTimeout < 0 {
+		return nil, E.New("udp_timeout must not be negative")
+	}
+	if udpTimeout == 0 {
+		udpTimeout = C.UDPTimeout
 	}
 
 	cfg, err := buildCommonRelayConfig(commonConfigParams{
@@ -109,6 +117,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		logger:        logger,
 		listenOptions: options.ListenOptions,
 		listenPortEnd: options.ListenPortEnd,
+		udpTimeout:    udpTimeout,
 		cfg:           cfg,
 		listener: listener.New(listener.Options{
 			Context: ctx,
@@ -243,6 +252,7 @@ func (h *Inbound) handleUDPStream(_ context.Context, flow relay.DatagramFlow, pe
 		return
 	}
 	metadata := h.buildMetadata(peer, user, destination)
+	metadata.UDPTimeout = h.udpTimeout
 	if metadata.User != "" {
 		h.logger.InfoContext(ctx, "[", metadata.User, "] inbound packet connection from ", metadata.Source, " to ", metadata.Destination)
 	} else {

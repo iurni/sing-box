@@ -64,11 +64,12 @@ func boolPtr(v bool) *bool { return &v }
 
 type testRouter struct {
 	adapter.Router
-	mu           sync.Mutex
-	seenTCPUsers []string
-	seenUDPUsers []string
-	seenSources  []M.Socksaddr
-	dialer       net.Dialer
+	mu              sync.Mutex
+	seenTCPUsers    []string
+	seenUDPUsers    []string
+	seenUDPTimeouts []time.Duration
+	seenSources     []M.Socksaddr
+	dialer          net.Dialer
 }
 
 func (r *testRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -105,6 +106,7 @@ func (r *testRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metad
 func (r *testRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	r.mu.Lock()
 	r.seenUDPUsers = append(r.seenUDPUsers, metadata.User)
+	r.seenUDPTimeouts = append(r.seenUDPTimeouts, metadata.UDPTimeout)
 	r.seenSources = append(r.seenSources, metadata.Source)
 	r.mu.Unlock()
 
@@ -473,6 +475,9 @@ func TestTsubasaEndToEndTCPAndUDP(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DialContext UDP: %v", err)
 			}
+			if _, ok := uconn.RemoteAddr().(*net.UDPAddr); !ok {
+				t.Fatalf("expected *net.UDPAddr on bound UDP conn, got %T (%v)", uconn.RemoteAddr(), uconn.RemoteAddr())
+			}
 			msg := []byte("hello-tsubasa-udp")
 			if _, err := uconn.Write(msg); err != nil {
 				t.Fatalf("UDP Write: %v", err)
@@ -513,10 +518,11 @@ func TestTsubasaEndToEndTCPAndUDP(t *testing.T) {
 				t.Fatalf("unexpected multi-dst UDP responses: %+v", seen)
 			}
 
-			// 4. Verify inbound metadata attribution.
+			// 4. Verify inbound metadata attribution and UDP timeout propagation.
 			router.mu.Lock()
 			tcpUsers := append([]string(nil), router.seenTCPUsers...)
 			udpUsers := append([]string(nil), router.seenUDPUsers...)
+			udpTimeouts := append([]time.Duration(nil), router.seenUDPTimeouts...)
 			sources := append([]M.Socksaddr(nil), router.seenSources...)
 			router.mu.Unlock()
 			if len(tcpUsers) == 0 || tcpUsers[0] != "alice" {
@@ -524,6 +530,11 @@ func TestTsubasaEndToEndTCPAndUDP(t *testing.T) {
 			}
 			if len(udpUsers) < 3 || udpUsers[0] != "alice" {
 				t.Fatalf("UDP metadata.User = %v, want alice", udpUsers)
+			}
+			for _, d := range udpTimeouts {
+				if d <= 0 {
+					t.Fatalf("expected positive inbound metadata.UDPTimeout, got %v", d)
+				}
 			}
 			for _, src := range sources {
 				if !src.IsValid() {
@@ -1073,6 +1084,176 @@ func TestTsubasaInboundMultiUserParallel(t *testing.T) {
 	if len(seen) < 2 || seen[0] != "u0" || seen[1] != "u3" {
 		t.Fatalf("seenTCPUsers = %v, want [u0 u3]", seen)
 	}
+}
+
+func TestTsubasaIPv6AndMultiWorker(t *testing.T) {
+	tcpEchoAddr, stopTCP := startTCPEcho(t)
+	defer stopTCP()
+	udpEchoAddr, stopUDP := startUDPEcho(t, "v6w:")
+	defer stopUDP()
+
+	t.Run("ipv6_loopback", func(t *testing.T) {
+		probe, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		_ = probe.Close()
+
+		ctx := testBoxContext()
+		logger := log.NewNOPFactory().NewLogger("tsubasa-v6")
+		router := &testRouter{}
+		listenIP := badoption.Addr(netip.MustParseAddr("::1"))
+
+		inRaw, err := tsubasa.NewInbound(ctx, router, logger, "v6-in", option.TsubasaInboundOptions{
+			ListenOptions: option.ListenOptions{Listen: &listenIP, ListenPort: 0},
+			Password:      "ipv6-secret-key",
+		})
+		if err != nil {
+			t.Fatalf("NewInbound: %v", err)
+		}
+		in := inRaw.(*tsubasa.Inbound)
+		inScope := adapter.NewScope(ctx, logger)
+		if err := in.Start(adapter.StartStateStart, inScope); err != nil {
+			t.Fatalf("inbound Start: %v", err)
+		}
+		defer inScope.Close()
+
+		udpAddr := in.LocalAddr().(*net.UDPAddr)
+		outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "v6-out", option.TsubasaOutboundOptions{
+			ServerOptions: option.ServerOptions{Server: "::1", ServerPort: uint16(udpAddr.Port)},
+			Password:      "ipv6-secret-key",
+			Obfs:          true,
+		})
+		if err != nil {
+			t.Fatalf("NewOutbound: %v", err)
+		}
+		out := outRaw.(*tsubasa.Outbound)
+		outScope := adapter.NewScope(ctx, logger)
+		if err := out.Start(adapter.StartStateStart, outScope); err != nil {
+			t.Fatalf("outbound Start: %v", err)
+		}
+		defer outScope.Close()
+
+		dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// 256 KiB TCP echo exercises IPv6 client SendBatch/GSO and server/client UDP_GRO.
+		c, err := out.DialContext(dialCtx, N.NetworkTCP, tcpEchoAddr)
+		if err != nil {
+			t.Fatalf("IPv6 DialContext TCP: %v", err)
+		}
+		payload := make([]byte, 256*1024)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatal(err)
+		}
+		wErrCh := make(chan error, 1)
+		go func() {
+			_, werr := c.Write(payload)
+			wErrCh <- werr
+		}()
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("IPv6 TCP ReadFull: %v", err)
+		}
+		if werr := <-wErrCh; werr != nil {
+			t.Fatalf("IPv6 TCP Write: %v", werr)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("IPv6 TCP payload mismatch")
+		}
+		_ = c.Close()
+
+		// UDP echo over IPv6 transport.
+		pc, err := out.ListenPacket(dialCtx, udpEchoAddr)
+		if err != nil {
+			t.Fatalf("IPv6 ListenPacket: %v", err)
+		}
+		defer pc.Close()
+		if _, err := pc.WriteTo([]byte("hello-v6"), udpEchoAddr.UDPAddr()); err != nil {
+			t.Fatalf("IPv6 UDP WriteTo: %v", err)
+		}
+		_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		ubuf := make([]byte, 2048)
+		n, _, err := pc.ReadFrom(ubuf)
+		if err != nil {
+			t.Fatalf("IPv6 UDP ReadFrom: %v", err)
+		}
+		if string(ubuf[:n]) != "v6w:hello-v6" {
+			t.Fatalf("IPv6 UDP echo = %q", string(ubuf[:n]))
+		}
+	})
+
+	t.Run("multi_worker_reuseport", func(t *testing.T) {
+		probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := probe.LocalAddr().(*net.UDPAddr).Port
+		_ = probe.Close()
+
+		ctx := testBoxContext()
+		logger := log.NewNOPFactory().NewLogger("tsubasa-workers")
+		router := &testRouter{}
+		listenIP := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+
+		inRaw, err := tsubasa.NewInbound(ctx, router, logger, "workers-in", option.TsubasaInboundOptions{
+			ListenOptions: option.ListenOptions{Listen: &listenIP, ListenPort: uint16(port)},
+			Password:      "workers-secret-key",
+			Workers:       2,
+		})
+		if err != nil {
+			t.Fatalf("NewInbound: %v", err)
+		}
+		in := inRaw.(*tsubasa.Inbound)
+		inScope := adapter.NewScope(ctx, logger)
+		if err := in.Start(adapter.StartStateStart, inScope); err != nil {
+			t.Fatalf("inbound Start: %v", err)
+		}
+		defer inScope.Close()
+
+		outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "workers-out", option.TsubasaOutboundOptions{
+			ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(port)},
+			Password:      "workers-secret-key",
+			Obfs:          true,
+			Paths:         2,
+		})
+		if err != nil {
+			t.Fatalf("NewOutbound: %v", err)
+		}
+		out := outRaw.(*tsubasa.Outbound)
+		outScope := adapter.NewScope(ctx, logger)
+		if err := out.Start(adapter.StartStateStart, outScope); err != nil {
+			t.Fatalf("outbound Start: %v", err)
+		}
+		defer outScope.Close()
+
+		dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		c, err := out.DialContext(dialCtx, N.NetworkTCP, tcpEchoAddr)
+		if err != nil {
+			t.Fatalf("workers DialContext TCP: %v", err)
+		}
+		payload := make([]byte, 128*1024)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatal(err)
+		}
+		wErrCh := make(chan error, 1)
+		go func() {
+			_, werr := c.Write(payload)
+			wErrCh <- werr
+		}()
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("workers TCP ReadFull: %v", err)
+		}
+		if werr := <-wErrCh; werr != nil {
+			t.Fatalf("workers TCP Write: %v", werr)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("workers TCP payload mismatch")
+		}
+		_ = c.Close()
+	})
 }
 
 func itoa(n int) string {

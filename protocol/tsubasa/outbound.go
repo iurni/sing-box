@@ -62,7 +62,8 @@ type Outbound struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 
-	keepIdle atomic.Bool
+	keepIdle        atomic.Bool
+	openPacketConns atomic.Int32
 
 	mu           sync.Mutex
 	closed       bool
@@ -74,6 +75,7 @@ type Outbound struct {
 	ifaceRunning bool
 	ifacePending bool
 	ifaceWG      sync.WaitGroup
+	teardownWG   sync.WaitGroup
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaOutboundOptions) (adapter.Outbound, error) {
@@ -347,6 +349,7 @@ func (o *Outbound) Close() error {
 		client.Wait()
 	}
 	o.ifaceWG.Wait()
+	o.teardownWG.Wait()
 	return nil
 }
 
@@ -408,7 +411,7 @@ func (o *Outbound) CloseIdleConnections() {
 		return
 	}
 	o.mu.Lock()
-	if o.closed || o.client == nil || o.client.StreamsOpen() > 0 {
+	if o.closed || o.client == nil || o.client.StreamsOpen() > 0 || o.openPacketConns.Load() > 0 {
 		o.mu.Unlock()
 		return
 	}
@@ -419,7 +422,9 @@ func (o *Outbound) CloseIdleConnections() {
 	o.clientCtx = nil
 	o.clientCancel = nil
 	o.app = nil
+	o.teardownWG.Add(1)
 	o.mu.Unlock()
+	defer o.teardownWG.Done()
 
 	if clientCancel != nil {
 		clientCancel()
@@ -705,12 +710,17 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Destination = destination
 	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 
+	o.openPacketConns.Add(1)
 	client, err := o.ensureClient(ctx)
 	if err != nil {
+		o.openPacketConns.Add(-1)
 		return nil, err
 	}
 	if !client.DatagramsAvailable() {
+		o.openPacketConns.Add(-1)
 		return nil, E.Cause(relay.ErrNoStreams, "tsubasa server does not support UDP datagram streams")
 	}
-	return newOutboundPacketConn(client, o.udpTimeout), nil
+	return newOutboundPacketConn(client, o.udpTimeout, func() {
+		o.openPacketConns.Add(-1)
+	}), nil
 }

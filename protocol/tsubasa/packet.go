@@ -161,7 +161,10 @@ func (c *boundDatagramConn) LocalAddr() net.Addr {
 }
 
 func (c *boundDatagramConn) RemoteAddr() net.Addr {
-	return c.destination
+	if c.destination.IsDomain() {
+		return c.destination
+	}
+	return c.destination.UDPAddr()
 }
 
 func (c *boundDatagramConn) SetDeadline(t time.Time) error {
@@ -240,6 +243,7 @@ func (c *inboundPacketConn) SetWriteDeadline(time.Time) error {
 type outboundPacketConn struct {
 	client     *relay.Client
 	udpTimeout time.Duration
+	onClose    func()
 
 	recvCh chan receivedDatagram
 	closed chan struct{}
@@ -263,13 +267,14 @@ type udpFlowEntry struct {
 
 var _ N.NetPacketConn = (*outboundPacketConn)(nil)
 
-func newOutboundPacketConn(client *relay.Client, udpTimeout time.Duration) *outboundPacketConn {
+func newOutboundPacketConn(client *relay.Client, udpTimeout time.Duration, onClose func()) *outboundPacketConn {
 	if udpTimeout <= 0 {
 		udpTimeout = defaultUDPTimeout
 	}
 	return &outboundPacketConn{
 		client:       client,
 		udpTimeout:   udpTimeout,
+		onClose:      onClose,
 		recvCh:       make(chan receivedDatagram, udpRecvQueueSize),
 		closed:       make(chan struct{}),
 		flows:        make(map[M.Socksaddr]*udpFlowEntry),
@@ -511,6 +516,9 @@ func (c *outboundPacketConn) Close() error {
 	c.mu.Unlock()
 	for _, entry := range flows {
 		_ = entry.flow.Close()
+	}
+	if c.onClose != nil {
+		c.onClose()
 	}
 	for {
 		select {
