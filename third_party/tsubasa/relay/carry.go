@@ -327,7 +327,8 @@ func carriedConfig(cfg Config) Config {
 	cfg.Calibrate, cfg.CC = false, false
 	cfg.Obfs, cfg.ObfsPrefix, cfg.Look, cfg.LookName, cfg.LookTarget = false, "", "", "", ""
 	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
-	cfg.Control, cfg.Mesh = nil, nil
+	cfg.Control, cfg.Mesh, cfg.DialWire = nil, nil, nil
+	cfg.SkipWayOut = false
 	return cfg
 }
 

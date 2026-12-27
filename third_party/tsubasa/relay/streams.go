@@ -1104,6 +1104,10 @@ func (c *Client) sendStreamBatch(cs *clientStreams, path uint8, pkts [][]byte, f
 	}
 	err := writeBatchPath(tun, cs.wires)
 	clear(cs.wires)
+	if errors.Is(err, errTooLong) {
+		c.fitMTU(l, tun)
+		return firstErr
+	}
 	if err != nil {
 		return err
 	}

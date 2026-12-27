@@ -155,6 +155,9 @@ func buildCommonRelayConfig(p commonConfigParams) (relay.Config, error) {
 	if p.reorder != nil {
 		reorder = *p.reorder
 	}
+	if p.streamSendBuffer < 0 {
+		return relay.Config{}, E.New("stream_send_buffer must not be negative")
+	}
 	connWindow, streamWindow, streamSendBuffer := applyDefaultWindows(
 		p.connWindow,
 		p.streamWindow,

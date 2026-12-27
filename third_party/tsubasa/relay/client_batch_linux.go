@@ -20,6 +20,7 @@ import (
 // in one sendmmsg / UDP_SEGMENT (GSO) system call, mirroring server batchWriter.
 type clientBatchWriter struct {
 	mu    sync.Mutex
+	udp   *net.UDPConn
 	v4    *ipv4.PacketConn
 	v6    *ipv6.PacketConn
 	msgs  []ipv4.Message
@@ -33,13 +34,33 @@ func newClientBatchWriter(c *net.UDPConn) *clientBatchWriter {
 	}
 	ra, _ := c.RemoteAddr().(*net.UDPAddr)
 	if ra != nil && ra.IP.To4() != nil {
-		return &clientBatchWriter{v4: ipv4.NewPacketConn(c)}
+		return &clientBatchWriter{udp: c, v4: ipv4.NewPacketConn(c)}
 	}
 	la, _ := c.LocalAddr().(*net.UDPAddr)
 	if la != nil && la.IP.To4() != nil {
-		return &clientBatchWriter{v4: ipv4.NewPacketConn(c)}
+		return &clientBatchWriter{udp: c, v4: ipv4.NewPacketConn(c)}
 	}
-	return &clientBatchWriter{v6: ipv6.NewPacketConn(c)}
+	return &clientBatchWriter{udp: c, v6: ipv6.NewPacketConn(c)}
+}
+
+func (b *clientBatchWriter) exceedsRouteMTU(bufs [][]byte) bool {
+	mtu := routeMTU(b.udp)
+	if mtu <= 0 {
+		return false
+	}
+	room := mtu - udpHeaders
+	if b.v6 != nil {
+		room -= ipv6More
+	}
+	if room <= 0 {
+		return false
+	}
+	for _, p := range bufs {
+		if len(p) > room {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *clientBatchWriter) write(bufs [][]byte) error {
@@ -57,7 +78,9 @@ func (b *clientBatchWriter) write(bufs [][]byte) error {
 		if err2 != nil {
 			return err2
 		}
-		b.noGSO = true
+		if !errors.Is(err, unix.EMSGSIZE) || !b.exceedsRouteMTU(bufs) {
+			b.noGSO = true
+		}
 		return nil
 	}
 	return err
@@ -105,6 +128,8 @@ func (b *clientBatchWriter) send(bufs [][]byte, gso bool) error {
 			long, n = err, 1
 		} else if err != nil {
 			return err
+		} else if n <= 0 {
+			break
 		}
 		ms = ms[n:]
 	}

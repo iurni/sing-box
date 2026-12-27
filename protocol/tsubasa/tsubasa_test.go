@@ -264,6 +264,24 @@ func TestTsubasaOptionValidation(t *testing.T) {
 			},
 			want: "max_rate",
 		},
+		{
+			name: "look without look_name",
+			opts: option.TsubasaOutboundOptions{
+				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 15300},
+				Password:      "secret",
+				Look:          "quic",
+			},
+			want: "look_name",
+		},
+		{
+			name: "negative stream_send_buffer",
+			opts: option.TsubasaOutboundOptions{
+				ServerOptions:    option.ServerOptions{Server: "127.0.0.1", ServerPort: 15300},
+				Password:         "secret",
+				StreamSendBuffer: -1,
+			},
+			want: "stream_send_buffer",
+		},
 	}
 	for _, tc := range outCases {
 		t.Run("outbound/"+tc.name, func(t *testing.T) {
@@ -962,8 +980,9 @@ func TestTsubasaInterfaceUpdateAndIdleClose(t *testing.T) {
 	out.CloseIdleConnections()
 	echo("after-keep-idle")
 
-	// 4. CloseIdleConnections() tears down idle session cleanly, and next dial lazily reconnects.
+	// 4. CloseIdleConnections() racing with InterfaceUpdated() must tear down cleanly, and next dial lazily reconnects.
 	out.SetKeepIdleConnections(false)
+	out.InterfaceUpdated(context.Background())
 	out.CloseIdleConnections()
 	echo("after-close-idle-reconnect")
 }

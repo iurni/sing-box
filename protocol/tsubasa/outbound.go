@@ -68,6 +68,7 @@ type Outbound struct {
 	closed       bool
 	starting     *clientStart
 	client       *relay.Client
+	clientCtx    context.Context
 	clientCancel context.CancelFunc
 	app          *nopPacketIO
 	ifaceRunning bool
@@ -194,6 +195,9 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	if err := baseCfg.Validate(); err != nil {
 		return nil, E.Cause(err, "invalid tsubasa outbound config")
 	}
+	if baseCfg.Look != "" && baseCfg.LookName == "" {
+		return nil, E.New("tsubasa look_name is required when look is set")
+	}
 
 	var hopCfg relay.Config
 	hasVia := options.Via != nil
@@ -232,6 +236,9 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		}
 		if err := hopCfg.Validate(); err != nil {
 			return nil, E.Cause(err, "invalid tsubasa via config")
+		}
+		if hopCfg.Look != "" && hopCfg.LookName == "" {
+			return nil, E.New("tsubasa via.look_name is required when via.look is set")
 		}
 	}
 
@@ -287,17 +294,15 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		closeCtx:       closeCtx,
 		closeCancel:    closeCancel,
 	}
-	out.baseCfg.DialWire = out.dialWire
-	if out.hasVia {
-		out.hopCfg.DialWire = out.dialWire
-	}
 	return out, nil
 }
 
-func (o *Outbound) dialWire(addr *net.UDPAddr) (net.Conn, error) {
-	dialCtx, cancel := context.WithTimeout(o.closeCtx, o.connectTimeout)
-	defer cancel()
-	return o.outboundDialer.DialContext(dialCtx, N.NetworkUDP, M.SocksaddrFromNet(addr).Unwrap())
+func (o *Outbound) newDialWire(sessionCtx context.Context) func(addr *net.UDPAddr) (net.Conn, error) {
+	return func(addr *net.UDPAddr) (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(sessionCtx, o.connectTimeout)
+		defer cancel()
+		return o.outboundDialer.DialContext(dialCtx, N.NetworkUDP, M.SocksaddrFromNet(addr).Unwrap())
+	}
 }
 
 func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -324,6 +329,7 @@ func (o *Outbound) Close() error {
 	clientCancel := o.clientCancel
 	app := o.app
 	o.client = nil
+	o.clientCtx = nil
 	o.clientCancel = nil
 	o.app = nil
 	o.mu.Unlock()
@@ -370,11 +376,12 @@ func (o *Outbound) InterfaceUpdated(_ context.Context) {
 				return
 			}
 			client := o.client
+			clientCtx := o.clientCtx
 			o.ifacePending = false
 			o.mu.Unlock()
 
 			if client != nil {
-				client.HandleInterfaceUpdate()
+				client.HandleInterfaceUpdate(clientCtx)
 			}
 
 			o.mu.Lock()
@@ -409,6 +416,7 @@ func (o *Outbound) CloseIdleConnections() {
 	clientCancel := o.clientCancel
 	app := o.app
 	o.client = nil
+	o.clientCtx = nil
 	o.clientCancel = nil
 	o.app = nil
 	o.mu.Unlock()
@@ -470,20 +478,24 @@ func (o *Outbound) runStart(st *clientStart) {
 		return
 	}
 
+	sessionCtx, sessionCancel := context.WithCancel(o.closeCtx)
+	dialWire := o.newDialWire(sessionCtx)
+
 	cfg := o.baseCfg
 	cfg.Also = also
+	cfg.DialWire = dialWire
 	app := newNopPacketIO()
 
 	var client *relay.Client
 	if o.hasVia {
 		hopCfg := o.hopCfg
 		hopCfg.Also = also
+		hopCfg.DialWire = dialWire
 		client = relay.NewCarriedClientVia(app, viaServers, hopCfg, cfg, o.keepalive)
 	} else {
 		client = relay.NewPacketClient(app, servers, cfg, o.keepalive)
 	}
 
-	sessionCtx, sessionCancel := context.WithCancel(o.closeCtx)
 	handshakeTimer := time.AfterFunc(o.connectTimeout, sessionCancel)
 	err = client.Start(sessionCtx)
 	if !handshakeTimer.Stop() && err == nil {
@@ -512,6 +524,7 @@ func (o *Outbound) runStart(st *clientStart) {
 		return
 	}
 	o.client = client
+	o.clientCtx = sessionCtx
 	o.clientCancel = sessionCancel
 	o.app = app
 	o.starting = nil

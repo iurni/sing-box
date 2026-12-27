@@ -265,21 +265,12 @@ func (h *Inbound) buildMetadata(peer netip.AddrPort, user string, destination M.
 }
 
 func formatInboundListenAddr(listen *badoption.Addr, port, portEnd uint16) string {
-	var host string
-	if listen != nil {
-		addr := netip.Addr(*listen).Unmap()
-		if addr.IsValid() && !addr.IsUnspecified() {
-			host = addr.String()
-		}
-	}
+	addr := listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})).Unmap()
 	portSpec := strconv.Itoa(int(port))
 	if portEnd > port {
 		portSpec += "-" + strconv.Itoa(int(portEnd))
 	}
-	if host == "" {
-		return ":" + portSpec
-	}
-	return net.JoinHostPort(host, portSpec)
+	return net.JoinHostPort(addr.String(), portSpec)
 }
 
 func deriveInboundKeys(cfg *relay.Config, sharedPassword string, users []option.TsubasaUser) error {

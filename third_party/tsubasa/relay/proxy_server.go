@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+
+	"github.com/sagernet/sing-box/third_party/tsubasa/link"
 )
 
 // PacketWire is the datagram socket interface a Server reads and writes.
@@ -76,8 +78,18 @@ func (st *serverStreams) peerAddr() netip.AddrPort {
 // HandleInterfaceUpdate notifies an active Client that the host's network
 // interfaces changed (e.g. Android Wi-Fi <-> cellular handover via sing-box's
 // InterfaceUpdateListener), migrating flows or reconnecting cleanly.
-func (c *Client) HandleInterfaceUpdate() {
-	if c.currentLink() == nil {
+func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
+	if c.chain != nil {
+		c.chain.HandleInterfaceUpdate(ctx)
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	c.hsMu.Lock()
+	shut := c.shut
+	c.hsMu.Unlock()
+	if shut || c.currentLink() == nil {
 		return
 	}
 	if c.moveFlows() {
@@ -99,7 +111,31 @@ func (c *Client) HandleInterfaceUpdate() {
 		}
 		return
 	}
-	c.reconnect()
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if c.shut || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if err := c.handshake(); err != nil {
+		c.cfg.logf("interface update reconnect: %v", err)
+	}
+}
+
+func (c *Client) fitMTU(l *link.Link, tun wireConn) {
+	_, mtu, err := c.cfg.wayOut(c.currentServer())
+	if err != nil || mtu <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.mtu > 0 && mtu >= c.mtu {
+		c.mu.Unlock()
+		return
+	}
+	c.mtu = mtu
+	six := c.shorter
+	c.mu.Unlock()
+	l.Fits(c.cfg.on(false).longest(mtu, six))
+	c.size(l, tun, false)
 }
 
 type upstreamHolder interface {
