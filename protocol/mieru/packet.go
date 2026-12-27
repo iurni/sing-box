@@ -228,7 +228,7 @@ var (
 	_ N.FrontHeadroom  = (*mieruPacketConn)(nil)
 	_ N.RearHeadroom   = (*mieruPacketConn)(nil)
 	_ N.ReaderOverhead = (*mieruPacketConn)(nil)
-	_ N.EarlyConn      = (*mieruPacketConn)(nil)
+	_ N.EarlyReader    = (*mieruPacketConn)(nil)
 	_ N.EarlyWriter    = (*mieruPacketConn)(nil)
 )
 
@@ -247,8 +247,8 @@ func newMieruEarlyPacketConn(conn net.Conn, earlyReq []byte) *mieruPacketConn {
 	}
 }
 
-func (c *mieruPacketConn) NeedHandshake() bool {
-	return c.earlyReq != nil && !c.reqSent.Load()
+func (c *mieruPacketConn) NeedHandshakeForRead() bool {
+	return c.earlyReq != nil && !c.respRead.Load()
 }
 
 func (c *mieruPacketConn) NeedHandshakeForWrite() bool {
@@ -466,7 +466,7 @@ var (
 	_ N.FrontHeadroom  = (*mieruBoundPacketConn)(nil)
 	_ N.RearHeadroom   = (*mieruBoundPacketConn)(nil)
 	_ N.ReaderOverhead = (*mieruBoundPacketConn)(nil)
-	_ N.EarlyConn      = (*mieruBoundPacketConn)(nil)
+	_ N.EarlyReader    = (*mieruBoundPacketConn)(nil)
 	_ N.EarlyWriter    = (*mieruBoundPacketConn)(nil)
 )
 

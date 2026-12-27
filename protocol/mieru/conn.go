@@ -103,11 +103,11 @@ func (c *mieruSessionConn) Write(p []byte) (int, error) {
 
 func (c *mieruSessionConn) ReadBuffer(buffer *buf.Buffer) error {
 	n, err := c.Read(buffer.FreeBytes())
-	if err != nil {
-		return err
-	}
 	buffer.Truncate(n)
-	return nil
+	if n > 0 && errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func (c *mieruSessionConn) WriteBuffer(buffer *buf.Buffer) error {
@@ -339,8 +339,8 @@ type mieruEarlyConn struct {
 }
 
 var (
+	_ N.EarlyReader   = (*mieruEarlyConn)(nil)
 	_ N.EarlyWriter   = (*mieruEarlyConn)(nil)
-	_ N.EarlyConn     = (*mieruEarlyConn)(nil)
 	_ N.ExtendedConn  = (*mieruEarlyConn)(nil)
 	_ N.FrontHeadroom = (*mieruEarlyConn)(nil)
 )
@@ -352,8 +352,8 @@ func newMieruEarlyConn(conn *mieruSessionConn, reqBytes []byte) *mieruEarlyConn 
 	}
 }
 
-func (c *mieruEarlyConn) NeedHandshake() bool {
-	return !c.reqSent.Load()
+func (c *mieruEarlyConn) NeedHandshakeForRead() bool {
+	return !c.respRead.Load()
 }
 
 func (c *mieruEarlyConn) NeedHandshakeForWrite() bool {

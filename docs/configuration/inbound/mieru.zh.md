@@ -31,7 +31,7 @@ icon: material/new-box
 
 参阅 [监听字段](/zh/configuration/shared/listen/)。
 
-必须填写 `listen_port` 和 `listen_ports` 中至少一项。
+必须填写 `listen_port` 和 `listen_ports` 中至少一项。若省略 `listen`，将与其他 sing-box 入站保持一致默认绑定 `127.0.0.1`；如需接受外部连接，请显式设置 `"listen": "::"` 或 `"0.0.0.0"`。
 
 ### 字段
 

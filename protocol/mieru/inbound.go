@@ -56,7 +56,7 @@ type Inbound struct {
 	mu         sync.Mutex
 	mux        *mieruprotocol.Mux
 	acceptDone chan struct{}
-	listeners  []*listener.Listener
+	closers    []io.Closer
 	boundAddrs []net.Addr
 }
 
@@ -89,6 +89,9 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.mux != nil {
+		return E.New("mieru server is already started")
+	}
 
 	factory := &mieruListenerFactory{inbound: h}
 	mux := mieruprotocol.NewMux(false)
@@ -100,6 +103,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		SetEndpoints(h.endpoints)
 
 	if err := mux.Start(); err != nil {
+		_ = mux.Close()
 		factory.closeAll()
 		return fmt.Errorf("failed to start mieru server: %w", err)
 	}
@@ -107,7 +111,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	acceptDone := make(chan struct{})
 	h.mux = mux
 	h.acceptDone = acceptDone
-	h.listeners, h.boundAddrs = factory.take()
+	h.closers, h.boundAddrs = factory.take()
 	h.running.Store(true)
 	scope.Add(h.Close)
 
@@ -126,10 +130,10 @@ func (h *Inbound) Close() error {
 	h.mu.Lock()
 	mux := h.mux
 	acceptDone := h.acceptDone
-	listeners := h.listeners
+	closers := h.closers
 	h.mux = nil
 	h.acceptDone = nil
-	h.listeners = nil
+	h.closers = nil
 	h.boundAddrs = nil
 	h.mu.Unlock()
 
@@ -139,8 +143,8 @@ func (h *Inbound) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	for _, l := range listeners {
-		if err := l.Close(); err != nil && !E.IsClosed(err) {
+	for _, closer := range closers {
+		if err := closer.Close(); err != nil && !E.IsClosed(err) {
 			errs = append(errs, err)
 		}
 	}
@@ -206,7 +210,10 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 		return
 	}
 
-	if err := writeSocks5SuccessResponse(conn); err != nil {
+	_ = conn.SetWriteDeadline(time.Now().Add(defaultHandshakeTimeout))
+	err = writeSocks5SuccessResponse(conn)
+	_ = conn.SetWriteDeadline(time.Time{})
+	if err != nil {
 		_ = conn.Close()
 		h.logger.DebugContext(ctx, "failed to write mieru response: ", err)
 		return
@@ -264,7 +271,7 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 type mieruListenerFactory struct {
 	inbound    *Inbound
 	mu         sync.Mutex
-	listeners  []*listener.Listener
+	closers    []io.Closer
 	boundAddrs []net.Addr
 }
 
@@ -273,29 +280,29 @@ var (
 	_ mierucommon.PacketListenerFactory = (*mieruListenerFactory)(nil)
 )
 
-func (f *mieruListenerFactory) record(l *listener.Listener, addr net.Addr) {
+func (f *mieruListenerFactory) record(closer io.Closer, addr net.Addr) {
 	f.mu.Lock()
-	f.listeners = append(f.listeners, l)
+	f.closers = append(f.closers, closer)
 	if addr != nil {
 		f.boundAddrs = append(f.boundAddrs, addr)
 	}
 	f.mu.Unlock()
 }
 
-func (f *mieruListenerFactory) take() ([]*listener.Listener, []net.Addr) {
+func (f *mieruListenerFactory) take() ([]io.Closer, []net.Addr) {
 	f.mu.Lock()
-	listeners := f.listeners
+	closers := f.closers
 	addrs := f.boundAddrs
-	f.listeners = nil
+	f.closers = nil
 	f.boundAddrs = nil
 	f.mu.Unlock()
-	return listeners, addrs
+	return closers, addrs
 }
 
 func (f *mieruListenerFactory) closeAll() {
-	listeners, _ := f.take()
-	for _, l := range listeners {
-		_ = l.Close()
+	closers, _ := f.take()
+	for _, closer := range closers {
+		_ = closer.Close()
 	}
 }
 
@@ -322,11 +329,12 @@ func (f *mieruListenerFactory) Listen(_ context.Context, _, address string) (net
 	if err != nil {
 		return nil, err
 	}
-	f.record(l, tcpListener.Addr())
-	return &mieruTCPListener{
+	wrapped := &mieruTCPListener{
 		Listener: tcpListener,
 		owner:    l,
-	}, nil
+	}
+	f.record(wrapped, tcpListener.Addr())
+	return wrapped, nil
 }
 
 func (f *mieruListenerFactory) ListenPacket(_ context.Context, _, address string) (net.PacketConn, error) {
@@ -339,11 +347,12 @@ func (f *mieruListenerFactory) ListenPacket(_ context.Context, _, address string
 	if err != nil {
 		return nil, err
 	}
-	f.record(l, udpConn.LocalAddr())
-	return &mieruUDPListenerConn{
+	wrapped := &mieruUDPListenerConn{
 		PacketConn: udpConn,
 		owner:      l,
-	}, nil
+	}
+	f.record(wrapped, udpConn.LocalAddr())
+	return wrapped, nil
 }
 
 // mieruTCPListener wraps sing-box's native TCP listener so accepted mieru

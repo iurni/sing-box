@@ -39,7 +39,16 @@ var (
 
 type muxInstance struct {
 	mux     *mieruprotocol.Mux
+	ctx     context.Context
+	cancel  context.CancelFunc
+	dialWG  sync.WaitGroup
 	streams int
+}
+
+func (m *muxInstance) close() error {
+	m.cancel()
+	m.dialWG.Wait()
+	return m.mux.Close()
 }
 
 type Outbound struct {
@@ -156,11 +165,14 @@ func (o *Outbound) Close() error {
 	o.closed = true
 	active := o.active
 	o.active = nil
+	if active != nil {
+		active.cancel()
+	}
 	o.mu.Unlock()
 
 	var err error
 	if active != nil {
-		err = active.mux.Close()
+		err = active.close()
 	}
 	o.teardownWG.Wait()
 	return err
@@ -171,6 +183,7 @@ func (o *Outbound) InterfaceUpdated(_ context.Context) {
 	active := o.active
 	o.active = nil
 	if active != nil {
+		active.cancel()
 		o.teardownWG.Add(1)
 	}
 	o.mu.Unlock()
@@ -178,7 +191,7 @@ func (o *Outbound) InterfaceUpdated(_ context.Context) {
 	if active != nil {
 		go func() {
 			defer o.teardownWG.Done()
-			_ = active.mux.Close()
+			_ = active.close()
 		}()
 	}
 }
@@ -204,11 +217,12 @@ func (o *Outbound) CloseIdleConnections() {
 	}
 	active := o.active
 	o.active = nil
+	active.cancel()
 	o.teardownWG.Add(1)
 	o.mu.Unlock()
 
 	defer o.teardownWG.Done()
-	_ = active.mux.Close()
+	_ = active.close()
 }
 
 func (o *Outbound) hasActiveMux() bool {
@@ -217,30 +231,42 @@ func (o *Outbound) hasActiveMux() bool {
 	return o.active != nil
 }
 
-func (o *Outbound) acquireMux() (*muxInstance, error) {
+func (o *Outbound) acquireMux() (*muxInstance, func(), error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
-		return nil, net.ErrClosed
+		return nil, nil, net.ErrClosed
 	}
 	if o.active == nil {
 		mux, err := appctlcommon.NewClientMuxFromProfile(o.profile, o.mieruDialer, o.mieruDialer, o.resolver, o.dnsConfig)
 		if err != nil {
-			return nil, fmt.Errorf("failed to start mieru client mux: %w", err)
+			return nil, nil, fmt.Errorf("failed to start mieru client mux: %w", err)
 		}
-		o.active = &muxInstance{mux: mux}
+		muxCtx, muxCancel := context.WithCancel(context.Background())
+		o.active = &muxInstance{
+			mux:    mux,
+			ctx:    muxCtx,
+			cancel: muxCancel,
+		}
 	}
-	o.active.streams++
-	return o.active, nil
+	inst := o.active
+	inst.streams++
+	inst.dialWG.Add(1)
+	var doneOnce sync.Once
+	endDial := func() {
+		doneOnce.Do(inst.dialWG.Done)
+	}
+	return inst, endDial, nil
 }
 
 func (o *Outbound) releaseStream(inst *muxInstance, keepSession bool) {
-	var toClose *mieruprotocol.Mux
+	var toClose *muxInstance
 	o.mu.Lock()
 	inst.streams--
 	if o.active == inst && o.closeIdle && !keepSession && inst.streams <= 0 {
-		toClose = inst.mux
+		toClose = inst
 		o.active = nil
+		inst.cancel()
 		o.teardownWG.Add(1)
 	}
 	o.mu.Unlock()
@@ -248,7 +274,7 @@ func (o *Outbound) releaseStream(inst *muxInstance, keepSession bool) {
 	if toClose != nil {
 		go func() {
 			defer o.teardownWG.Done()
-			_ = toClose.Close()
+			_ = toClose.close()
 		}()
 	}
 }
@@ -262,19 +288,49 @@ func (o *Outbound) allowNetwork(network string) bool {
 	return false
 }
 
+type muxContextKey struct{}
+
+func dialCancelErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if muxCtx, ok := ctx.Value(muxContextKey{}).(context.Context); ok {
+		return muxCtx.Err()
+	}
+	return nil
+}
+
 func (o *Outbound) openSession(ctx context.Context, command byte, destination M.Socksaddr) (*mieruSessionConn, []byte, error) {
 	reqBytes, err := encodeSocks5Request(command, destination)
 	if err != nil {
 		return nil, nil, E.Cause(err, "failed to encode destination address")
 	}
 	keepSession := adapter.KeepSessionFromContext(ctx)
-	inst, err := o.acquireMux()
+	inst, endDial, err := o.acquireMux()
 	if err != nil {
 		return nil, nil, err
 	}
-	rawConn, err := inst.mux.DialContext(ctx)
+	dialCtx, stopDial := context.WithCancel(context.WithValue(ctx, muxContextKey{}, inst.ctx))
+	stopLink := context.AfterFunc(inst.ctx, stopDial)
+	rawConn, err := inst.mux.DialContext(dialCtx)
+	stopLink()
+	stopDial()
+	if err == nil && inst.ctx.Err() != nil {
+		_ = rawConn.Close()
+		err = inst.ctx.Err()
+	}
+	endDial()
 	if err != nil {
 		o.releaseStream(inst, false)
+		// Upstream mieru Mux.newUnderlay formats dial errors with %v, dropping
+		// context error wrapping; restore ctx/inst cancellation errors so
+		// sing-box E.IsCanceled and E.IsTimeout work reliably.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		if instErr := inst.ctx.Err(); instErr != nil {
+			return nil, nil, instErr
+		}
 		return nil, nil, err
 	}
 	sessionConn := newMieruSessionConn(rawConn, func() {
@@ -434,6 +490,10 @@ func (md *mieruDialer) DialContext(ctx context.Context, network, address string)
 	if err != nil {
 		return nil, err
 	}
+	if ctxErr := dialCancelErr(ctx); ctxErr != nil {
+		_ = conn.Close()
+		return nil, ctxErr
+	}
 	if N.NetworkName(network) == N.NetworkTCP {
 		return newMieruBufferedConn(conn), nil
 	}
@@ -446,7 +506,15 @@ func (md *mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr s
 	}
 	expected := M.ParseSocksaddr(raddr).Unwrap()
 	if !expected.IsIP() {
-		return md.dialer.ListenPacket(ctx, expected)
+		conn, err := md.dialer.ListenPacket(ctx, expected)
+		if err != nil {
+			return nil, err
+		}
+		if ctxErr := dialCancelErr(ctx); ctxErr != nil {
+			_ = conn.Close()
+			return nil, ctxErr
+		}
+		return conn, nil
 	}
 
 	candidates := md.udpResolver.candidatesFor(expected.Addr)
@@ -459,6 +527,10 @@ func (md *mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr s
 		if err != nil {
 			return nil, err
 		}
+		if ctxErr := dialCancelErr(ctx); ctxErr != nil {
+			_ = conn.Close()
+			return nil, ctxErr
+		}
 		if !chosenAddr.IsValid() {
 			chosenAddr = expected.Addr
 		}
@@ -467,9 +539,17 @@ func (md *mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr s
 
 	var errs []error
 	for _, candidate := range candidates {
+		if ctxErr := dialCancelErr(ctx); ctxErr != nil {
+			errs = append(errs, ctxErr)
+			break
+		}
 		target := M.SocksaddrFrom(candidate, expected.Port)
 		conn, err := md.dialer.ListenPacket(ctx, target)
 		if err == nil {
+			if ctxErr := dialCancelErr(ctx); ctxErr != nil {
+				_ = conn.Close()
+				return nil, ctxErr
+			}
 			return newMieruUDPClientPacketConn(conn, expected.AddrPort(), target.AddrPort()), nil
 		}
 		errs = append(errs, err)

@@ -31,7 +31,7 @@ icon: material/new-box
 
 See [Listen Fields](/configuration/shared/listen/) for details.
 
-Must set at least one field between `listen_port` and `listen_ports`.
+Must set at least one field between `listen_port` and `listen_ports`. If `listen` is omitted, it defaults to `127.0.0.1` like other sing-box inbounds; set `"listen": "::"` or `"0.0.0.0"` to accept external connections.
 
 ### Fields
 

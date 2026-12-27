@@ -14,14 +14,6 @@ import (
 	"testing"
 	"time"
 
-	mieruclient "github.com/enfein/mieru/v3/apis/client"
-	mierucommon "github.com/enfein/mieru/v3/apis/common"
-	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
-	mierumodel "github.com/enfein/mieru/v3/apis/model"
-	mieruserver "github.com/enfein/mieru/v3/apis/server"
-	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
-	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
-	mierustderror "github.com/enfein/mieru/v3/pkg/stderror"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -32,6 +24,15 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
+	mieruclient "github.com/enfein/mieru/v3/apis/client"
+	mierucommon "github.com/enfein/mieru/v3/apis/common"
+	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
+	mierumodel "github.com/enfein/mieru/v3/apis/model"
+	mieruserver "github.com/enfein/mieru/v3/apis/server"
+	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
+	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	mierustderror "github.com/enfein/mieru/v3/pkg/stderror"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -309,10 +310,13 @@ func (c *wipeDeadlineConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *wipeDeadlineConn) Close() error                     { return nil }
-func (c *wipeDeadlineConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (c *wipeDeadlineConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (c *wipeDeadlineConn) SetDeadline(t time.Time) error    { _ = c.SetReadDeadline(t); return c.SetWriteDeadline(t) }
+func (c *wipeDeadlineConn) Close() error         { return nil }
+func (c *wipeDeadlineConn) LocalAddr() net.Addr  { return &net.TCPAddr{} }
+func (c *wipeDeadlineConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+func (c *wipeDeadlineConn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
 func (c *wipeDeadlineConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.readDeadline = t
@@ -360,6 +364,20 @@ func TestMieruSessionConnDeadlinesAndTimeoutTranslation(t *testing.T) {
 	if _, err := sc.Write([]byte("a")); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("Write err = %v, want os.ErrDeadlineExceeded", err)
 	}
+	// ReadBuffer preserves n > 0 bytes returned alongside io.EOF (matching bufio.ExtendedReaderWrapper).
+	eofConn := newMieruSessionConn(&eofWithDataConn{data: []byte("tail")}, nil)
+	rb := buf.NewSize(16)
+	defer rb.Release()
+	if err := eofConn.ReadBuffer(rb); err != nil {
+		t.Fatalf("ReadBuffer with (n>0, io.EOF) err = %v, want nil", err)
+	}
+	if string(rb.Bytes()) != "tail" {
+		t.Fatalf("ReadBuffer got %q, want tail", rb.Bytes())
+	}
+	rb.Reset()
+	if err := eofConn.ReadBuffer(rb); !errors.Is(err, io.EOF) {
+		t.Fatalf("second ReadBuffer err = %v, want io.EOF", err)
+	}
 	// onClose fires exactly once across multiple Close calls.
 	_ = sc.Close()
 	_ = sc.Close()
@@ -367,6 +385,21 @@ func TestMieruSessionConnDeadlinesAndTimeoutTranslation(t *testing.T) {
 		t.Fatalf("onClose fired %d times, want 1", got)
 	}
 }
+
+type eofWithDataConn struct {
+	net.Conn
+	data []byte
+	done bool
+}
+
+func (c *eofWithDataConn) Read(p []byte) (int, error) {
+	if c.done {
+		return 0, io.EOF
+	}
+	c.done = true
+	return copy(p, c.data), io.EOF
+}
+func (c *eofWithDataConn) SetReadDeadline(time.Time) error { return nil }
 
 func TestMieruEarlyConnClientFirstServerFirstAndPartialReply(t *testing.T) {
 	dest := M.ParseSocksaddrHostPort("example.test", 443)
@@ -390,8 +423,8 @@ func TestMieruEarlyConnClientFirstServerFirstAndPartialReply(t *testing.T) {
 		defer c2.Close()
 
 		early := newMieruEarlyConn(newMieruSessionConn(c1, nil), reqBytes)
-		if !early.NeedHandshakeForWrite() || !early.NeedHandshake() {
-			t.Fatal("expected NeedHandshakeForWrite/NeedHandshake before first write")
+		if !early.NeedHandshakeForWrite() || !early.NeedHandshakeForRead() {
+			t.Fatal("expected NeedHandshakeForWrite/NeedHandshakeForRead before first write/read")
 		}
 		if early.FrontHeadroom() != len(reqBytes) {
 			t.Fatalf("FrontHeadroom = %d, want %d", early.FrontHeadroom(), len(reqBytes))
@@ -430,8 +463,8 @@ func TestMieruEarlyConnClientFirstServerFirstAndPartialReply(t *testing.T) {
 		if string(reply) != "pong" {
 			t.Fatalf("reply = %q, want pong", reply)
 		}
-		if !early.ReaderReplaceable() {
-			t.Fatal("expected ReaderReplaceable after SOCKS5 response consumed")
+		if early.NeedHandshakeForRead() || !early.ReaderReplaceable() {
+			t.Fatal("expected reader handshake complete and ReaderReplaceable after SOCKS5 response consumed")
 		}
 	})
 
@@ -671,11 +704,11 @@ func (m *mockUDPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	m.wroteAddr = addr
 	return len(p), nil
 }
-func (m *mockUDPPacketConn) Close() error                       { return nil }
-func (m *mockUDPPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
-func (m *mockUDPPacketConn) SetDeadline(time.Time) error        { return nil }
-func (m *mockUDPPacketConn) SetReadDeadline(time.Time) error    { return nil }
-func (m *mockUDPPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+func (m *mockUDPPacketConn) Close() error                     { return nil }
+func (m *mockUDPPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (m *mockUDPPacketConn) SetDeadline(time.Time) error      { return nil }
+func (m *mockUDPPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (m *mockUDPPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestMieruUDPClientPacketConnNormalizationAndFailoverNAT(t *testing.T) {
 	// 1. IPv4-mapped IPv6 address from ReadFrom is normalized to plain IPv4 *net.UDPAddr.
@@ -999,11 +1032,12 @@ func TestMieruInboundAsyncHandshakeNoHeadOfLineBlocking(t *testing.T) {
 	defer out.Close()
 
 	// Open a stalled session that sends only 1 byte of the SOCKS5 header (so server enters readSocks5Request and waits).
-	inst, err := out.acquireMux()
+	inst, endDial, err := out.acquireMux()
 	if err != nil {
 		t.Fatal(err)
 	}
 	stalledConn, err := inst.mux.DialContext(context.Background())
+	endDial()
 	if err != nil {
 		out.releaseStream(inst, false)
 		t.Fatal(err)
@@ -1614,6 +1648,180 @@ func TestMieruPacketConnInteropWithUpstream(t *testing.T) {
 			}
 			if gotDest != tc.dest {
 				t.Fatalf("addr = %v, want %v", gotDest, tc.dest)
+			}
+		})
+	}
+}
+
+type closeTrackedConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+type raceTestDialer struct {
+	dialFn func(ctx context.Context) (net.Conn, error)
+}
+
+func (d *raceTestDialer) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	return d.dialFn(ctx)
+}
+
+func (d *raceTestDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, os.ErrInvalid
+}
+
+func TestMieruOutboundInterfaceUpdatedCancelsInFlightDialAndClosesLateConn(t *testing.T) {
+	logger := log.NewNOPFactory().NewLogger("mieru-iface-race")
+	profile, err := buildMieruClientProfile(option.MieruOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 12345},
+		Transport:     "TCP",
+		UserName:      "alice",
+		Password:      "secret-password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("cancel_slow_dial", func(t *testing.T) {
+		started := make(chan struct{})
+		d := &raceTestDialer{
+			dialFn: func(ctx context.Context) (net.Conn, error) {
+				close(started)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		out := &Outbound{
+			logger:           logger,
+			network:          []string{N.NetworkTCP, N.NetworkUDP},
+			multiplexEnabled: true,
+			earlyHandshake:   true,
+			profile:          profile,
+			mieruDialer:      &mieruDialer{dialer: d, multiplexEnabled: true},
+			dnsConfig:        &mierucommon.ClientDNSConfig{BypassDialerDNS: true},
+		}
+
+		dialErr := make(chan error, 1)
+		go func() {
+			_, err := out.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 80))
+			dialErr <- err
+		}()
+
+		<-started
+		out.InterfaceUpdated(context.Background())
+
+		select {
+		case err := <-dialErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("DialContext err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight DialContext was not canceled by InterfaceUpdated")
+		}
+		if err := out.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("close_late_conn", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		tracked := &closeTrackedConn{Conn: c1}
+
+		d := &raceTestDialer{
+			dialFn: func(_ context.Context) (net.Conn, error) {
+				close(started)
+				<-release
+				return tracked, nil
+			},
+		}
+		out := &Outbound{
+			logger:           logger,
+			network:          []string{N.NetworkTCP, N.NetworkUDP},
+			multiplexEnabled: true,
+			earlyHandshake:   true,
+			profile:          profile,
+			mieruDialer:      &mieruDialer{dialer: d, multiplexEnabled: true},
+			dnsConfig:        &mierucommon.ClientDNSConfig{BypassDialerDNS: true},
+		}
+
+		dialErr := make(chan error, 1)
+		go func() {
+			_, err := out.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 80))
+			dialErr <- err
+		}()
+
+		<-started
+		out.InterfaceUpdated(context.Background())
+		close(release)
+
+		select {
+		case err := <-dialErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("DialContext err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialContext did not return after release")
+		}
+		if err := out.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !tracked.closed.Load() {
+			t.Fatal("late underlay net.Conn returned after InterfaceUpdated was not closed")
+		}
+	})
+}
+
+func TestMieruInboundCloseIdempotentAndDuplicateStart(t *testing.T) {
+	logger := log.NewNOPFactory().NewLogger("mieru-inbound-lifecycle")
+	for _, transport := range []string{"TCP", "UDP"} {
+		t.Run(transport, func(t *testing.T) {
+			port := allocFreeLoopbackPort(t, transport)
+			listenAddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+			inRaw, err := NewInbound(context.Background(), &recordingRouter{}, logger, "mieru-in", option.MieruInboundOptions{
+				ListenOptions: option.ListenOptions{Listen: &listenAddr, ListenPort: port, ReuseAddr: true},
+				Transport:     transport,
+				Users:         []option.MieruUser{{Name: "alice", Password: "secret-password"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := inRaw.(*Inbound)
+			scope := adapter.NewScope(context.Background(), logger)
+			if err := scope.Start("inbound/mieru[mieru-in]", in, adapter.StartStateStart); err != nil {
+				t.Fatalf("first Start: %v", err)
+			}
+			if err := in.Start(adapter.StartStateStart, scope); err == nil {
+				t.Fatal("expected second Start to return an error")
+			}
+
+			// Calling Close on the wrapped listener/conn multiple times before Inbound.Close
+			// must be guarded by sync.Once and never double-close the owning listener.Listener.
+			in.mu.Lock()
+			if len(in.closers) != 1 {
+				in.mu.Unlock()
+				t.Fatalf("len(in.closers) = %d, want 1", len(in.closers))
+			}
+			closer := in.closers[0]
+			in.mu.Unlock()
+			if err := closer.Close(); err != nil {
+				t.Fatalf("first closer.Close: %v", err)
+			}
+			if err := closer.Close(); err != nil {
+				t.Fatalf("second closer.Close: %v", err)
+			}
+			if err := scope.Close(); err != nil {
+				t.Fatalf("scope.Close: %v", err)
+			}
+			if err := in.Close(); err != nil {
+				t.Fatalf("second Inbound.Close should be idempotent, got %v", err)
 			}
 		})
 	}
