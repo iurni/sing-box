@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/third_party/tsubasa/crypto"
@@ -18,13 +19,16 @@ import (
 )
 
 const (
-	defaultMTU            = 1452
-	defaultKeepalive      = 15 * time.Second
-	defaultConnectTimeout = 15 * time.Second
-	defaultUDPTimeout     = 2 * time.Minute
-	defaultFECResidual    = 0.001
-	maxUDPTargets         = 256
-	udpRecvQueueSize      = 256
+	defaultMTU                    = 1452
+	defaultKeepalive              = 15 * time.Second
+	defaultConnectTimeout         = 15 * time.Second
+	defaultUDPTimeout             = 2 * time.Minute
+	defaultFECResidual            = 0.001
+	maxUDPTargets                 = 256
+	udpRecvQueueSize              = 256
+	mobileDefaultConnWindow       = 4 * 1024 * 1024
+	mobileDefaultStreamWindow     = 2 * 1024 * 1024
+	mobileDefaultStreamSendBuffer = 2 * 1024 * 1024
 )
 
 type logBridge struct {
@@ -96,6 +100,25 @@ type commonConfigParams struct {
 	logger           log.ContextLogger
 }
 
+func applyDefaultWindows(connWindow, streamWindow uint64, streamSendBuffer int, isMobile bool) (uint64, uint64, int) {
+	if !isMobile {
+		return connWindow, streamWindow, streamSendBuffer
+	}
+	if connWindow == 0 {
+		connWindow = mobileDefaultConnWindow
+	}
+	if streamWindow == 0 {
+		streamWindow = mobileDefaultStreamWindow
+		if streamWindow > connWindow {
+			streamWindow = connWindow
+		}
+	}
+	if streamSendBuffer == 0 {
+		streamSendBuffer = mobileDefaultStreamSendBuffer
+	}
+	return connWindow, streamWindow, streamSendBuffer
+}
+
 func buildCommonRelayConfig(p commonConfigParams) (relay.Config, error) {
 	transport := strings.ToLower(strings.TrimSpace(p.transport))
 	if transport == "" {
@@ -132,6 +155,12 @@ func buildCommonRelayConfig(p commonConfigParams) (relay.Config, error) {
 	if p.reorder != nil {
 		reorder = *p.reorder
 	}
+	connWindow, streamWindow, streamSendBuffer := applyDefaultWindows(
+		p.connWindow,
+		p.streamWindow,
+		p.streamSendBuffer,
+		C.IsAndroid || C.IsIos,
+	)
 	cfg := relay.Config{
 		Win:              win,
 		MaxWire:          mtu,
@@ -150,9 +179,9 @@ func buildCommonRelayConfig(p commonConfigParams) (relay.Config, error) {
 		ReorderHold:      p.reorderHold,
 		ReorderDepth:     p.reorderDepth,
 		NoTailRepair:     p.noTailRepair,
-		StreamWindow:     p.streamWindow,
-		ConnWindow:       p.connWindow,
-		StreamSendBuffer: p.streamSendBuffer,
+		StreamWindow:     streamWindow,
+		ConnWindow:       connWindow,
+		StreamSendBuffer: streamSendBuffer,
 		MaxRate:          maxRate,
 		Logger:           newRelayLogger(p.logger),
 	}

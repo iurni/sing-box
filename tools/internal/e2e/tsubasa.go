@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEchoPort, udpEchoPort int) error {
+func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, useDetour bool, tcpEchoPort, udpEchoPort int) error {
 	tsubasaPort, err := unusedUDPPort()
 	if err != nil {
 		return err
@@ -23,6 +23,13 @@ func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEc
 	socksPort, err := unusedTCPPort()
 	if err != nil {
 		return err
+	}
+	var relayPort int
+	if useDetour {
+		relayPort, err = unusedTCPPort()
+		if err != nil {
+			return err
+		}
 	}
 
 	tsubasaOut := map[string]any{
@@ -34,8 +41,34 @@ func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEc
 		"domain_resolver": map[string]any{"server": "hosts", "strategy": "ipv4_only"},
 		"fec":             map[string]any{"enabled": true, "harq": true},
 	}
+	if useDetour {
+		tsubasaOut["detour"] = "relay"
+	}
 	for k, v := range outExtra {
 		tsubasaOut[k] = v
+	}
+
+	inbounds := []any{
+		map[string]any{
+			"type":        "tsubasa",
+			"tag":         "tsubasa-in",
+			"listen":      "127.0.0.1",
+			"listen_port": tsubasaPort,
+			"users": []any{
+				map[string]any{"name": "e2e-user", "password": "tsubasa-e2e-user-secret"},
+			},
+		},
+		map[string]any{"type": "socks", "tag": "client", "listen": "127.0.0.1", "listen_port": socksPort},
+	}
+	outbounds := []any{
+		tsubasaOut,
+		map[string]any{"type": "direct", "tag": "direct"},
+	}
+	directInbounds := []string{"tsubasa-in"}
+	if useDetour {
+		inbounds = append(inbounds, map[string]any{"type": "socks", "tag": "relay-in", "listen": "127.0.0.1", "listen_port": relayPort})
+		outbounds = append(outbounds, map[string]any{"type": "socks", "tag": "relay", "server": "127.0.0.1", "server_port": relayPort})
+		directInbounds = append(directInbounds, "relay-in")
 	}
 
 	cfg := map[string]any{
@@ -48,25 +81,11 @@ func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEc
 				},
 			},
 		},
-		"inbounds": []any{
-			map[string]any{
-				"type":        "tsubasa",
-				"tag":         "tsubasa-in",
-				"listen":      "127.0.0.1",
-				"listen_port": tsubasaPort,
-				"users": []any{
-					map[string]any{"name": "e2e-user", "password": "tsubasa-e2e-user-secret"},
-				},
-			},
-			map[string]any{"type": "socks", "tag": "client", "listen": "127.0.0.1", "listen_port": socksPort},
-		},
-		"outbounds": []any{
-			tsubasaOut,
-			map[string]any{"type": "direct", "tag": "direct"},
-		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
 		"route": map[string]any{
 			"rules": []any{
-				map[string]any{"inbound": "tsubasa-in", "outbound": "direct"},
+				map[string]any{"inbound": directInbounds, "outbound": "direct"},
 				map[string]any{"inbound": "client", "outbound": "tsubasa-out"},
 			},
 		},
@@ -122,7 +141,7 @@ func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEc
 		return dumpLogOnErr(errors.New("sing-box SOCKS listener did not start"))
 	}
 
-	// TCP echo through SOCKS -> tsubasa outbound -> tsubasa inbound -> direct.
+	// TCP echo through SOCKS -> tsubasa outbound -> (optional SOCKS detour) -> tsubasa inbound -> direct.
 	tcpConn, err := socksConnect(socksPort)
 	if err != nil {
 		return dumpLogOnErr(err)
@@ -146,7 +165,7 @@ func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEc
 		return dumpLogOnErr(fmt.Errorf("TCP echo mismatch: got %q, want %q", string(gotTCP), tcpMsg))
 	}
 
-	// UDP echo through SOCKS UDP ASSOCIATE -> tsubasa outbound -> tsubasa inbound -> direct.
+	// UDP echo through SOCKS UDP ASSOCIATE -> tsubasa outbound -> (optional SOCKS detour) -> tsubasa inbound -> direct.
 	ctrlConn, err := socksConnect(socksPort)
 	if err != nil {
 		return dumpLogOnErr(err)
@@ -184,15 +203,23 @@ func exerciseTsubasaMode(binaryPath, name string, outExtra map[string]any, tcpEc
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(string(logBytes), "[e2e-user] inbound connection from") ||
-		!strings.Contains(string(logBytes), "[e2e-user] inbound packet connection from") {
+	logText := string(logBytes)
+	if !strings.Contains(logText, "[e2e-user] inbound connection from") ||
+		!strings.Contains(logText, "[e2e-user] inbound packet connection from") {
 		return dumpLogOnErr(errors.New("expected tsubasa inbound user-attributed TCP and UDP logs"))
+	}
+	if useDetour {
+		expectedLog := fmt.Sprintf("inbound/socks[relay-in]: inbound packet connection to 127.0.0.1:%d", tsubasaPort)
+		if !strings.Contains(logText, expectedLog) {
+			return dumpLogOnErr(fmt.Errorf("traffic did not pass through the SOCKS detour with expected log %q", expectedLog))
+		}
 	}
 	fmt.Printf("tsubasa %s: TCP and UDP loopback E2E passed\n", name)
 	return nil
 }
 
-// RunTsubasa exercises tsubasa inbound and outbound TCP/UDP over loopback.
+// RunTsubasa exercises tsubasa inbound and outbound TCP/UDP over loopback,
+// including obfs multipath, QUIC mimic look, and native SOCKS detour chaining.
 func RunTsubasa(binaryPath string) error {
 	binary, err := filepath.Abs(binaryPath)
 	if err != nil {
@@ -235,10 +262,13 @@ func RunTsubasa(binaryPath string) error {
 	tcpPort := tcpEcho.Addr().(*net.TCPAddr).Port
 	udpPort := udpEcho.LocalAddr().(*net.UDPAddr).Port
 
-	if err := exerciseTsubasaMode(binary, "obfs", map[string]any{"obfs": true, "paths": 2}, tcpPort, udpPort); err != nil {
+	if err := exerciseTsubasaMode(binary, "obfs", map[string]any{"obfs": true, "paths": 2}, false, tcpPort, udpPort); err != nil {
 		return err
 	}
-	if err := exerciseTsubasaMode(binary, "quic-look", map[string]any{"look": "quic", "look_name": "www.example.com"}, tcpPort, udpPort); err != nil {
+	if err := exerciseTsubasaMode(binary, "quic-look", map[string]any{"look": "quic", "look_name": "www.example.com"}, false, tcpPort, udpPort); err != nil {
+		return err
+	}
+	if err := exerciseTsubasaMode(binary, "detour-socks", map[string]any{"obfs": true}, true, tcpPort, udpPort); err != nil {
 		return err
 	}
 	return nil

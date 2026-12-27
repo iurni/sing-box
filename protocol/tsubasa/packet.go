@@ -252,8 +252,8 @@ type outboundPacketConn struct {
 }
 
 type receivedDatagram struct {
-	payload []byte
-	source  M.Socksaddr
+	buffer *buf.Buffer
+	source M.Socksaddr
 }
 
 type udpFlowEntry struct {
@@ -361,13 +361,15 @@ func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlo
 			return
 		}
 		entry.lastUsed.Store(time.Now().UnixNano())
-		copied := make([]byte, len(pkt))
-		copy(copied, pkt)
+		b := buf.NewSize(len(pkt))
+		_, _ = b.Write(pkt)
 		select {
-		case c.recvCh <- receivedDatagram{payload: copied, source: destination}:
+		case c.recvCh <- receivedDatagram{buffer: b, source: destination}:
 		case <-c.closed:
+			b.Release()
 			return
 		default:
+			b.Release()
 			// Drop on full queue to avoid blocking the session receive loop.
 		}
 	}
@@ -421,10 +423,12 @@ func (c *outboundPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error)
 	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	if len(pkt.payload) > buffer.FreeLen() {
+	defer pkt.buffer.Release()
+	payload := pkt.buffer.Bytes()
+	if len(payload) > buffer.FreeLen() {
 		return M.Socksaddr{}, io.ErrShortBuffer
 	}
-	if _, err = buffer.Write(pkt.payload); err != nil {
+	if _, err = buffer.Write(payload); err != nil {
 		return M.Socksaddr{}, err
 	}
 	return pkt.source, nil
@@ -456,11 +460,13 @@ func (c *outboundPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if len(pkt.payload) > len(p) {
-		copy(p, pkt.payload)
+	defer pkt.buffer.Release()
+	payload := pkt.buffer.Bytes()
+	if len(payload) > len(p) {
+		copy(p, payload)
 		return len(p), pkt.source.UDPAddr(), io.ErrShortBuffer
 	}
-	n := copy(p, pkt.payload)
+	n := copy(p, payload)
 	if pkt.source.IsDomain() {
 		return n, pkt.source, nil
 	}
@@ -504,7 +510,16 @@ func (c *outboundPacketConn) Close() error {
 	for _, entry := range flows {
 		_ = entry.flow.Close()
 	}
-	return nil
+	for {
+		select {
+		case pkt := <-c.recvCh:
+			if pkt.buffer != nil {
+				pkt.buffer.Release()
+			}
+		default:
+			return nil
+		}
+	}
 }
 
 func (c *outboundPacketConn) LocalAddr() net.Addr {

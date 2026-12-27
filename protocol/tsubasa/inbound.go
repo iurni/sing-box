@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -84,30 +85,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	cfg.Idle = time.Duration(options.IdleTimeout)
 	cfg.Streams = true
 
-	if options.Password != "" {
-		psk, err := derivePSK(options.Password)
-		if err != nil {
-			return nil, err
-		}
-		cfg.PSK = psk
-	}
-	if len(options.Users) > 0 {
-		peers := make([]relay.Peer, 0, len(options.Users))
-		for i, u := range options.Users {
-			if u.Name == "" {
-				return nil, E.New("tsubasa inbound user[", i, "] name is empty")
-			}
-			psk, err := derivePSK(u.Password)
-			if err != nil {
-				return nil, E.Cause(err, "tsubasa inbound user ", u.Name)
-			}
-			peers = append(peers, relay.Peer{
-				Name:        u.Name,
-				PSK:         psk,
-				StreamsOnly: true,
-			})
-		}
-		cfg.Peers = peers
+	if err := deriveInboundKeys(&cfg, options.Password, options.Users); err != nil {
+		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, E.Cause(err, "invalid tsubasa inbound config")
@@ -301,4 +280,66 @@ func formatInboundListenAddr(listen *badoption.Addr, port, portEnd uint16) strin
 		return ":" + portSpec
 	}
 	return net.JoinHostPort(host, portSpec)
+}
+
+func deriveInboundKeys(cfg *relay.Config, sharedPassword string, users []option.TsubasaUser) error {
+	for i, u := range users {
+		if u.Name == "" {
+			return E.New("tsubasa inbound user[", i, "] name is empty")
+		}
+		if u.Password == "" {
+			return E.Cause(E.New("password is empty"), "tsubasa inbound user ", u.Name)
+		}
+	}
+
+	type keyJob struct {
+		password string
+		dest     *[]byte
+	}
+	var jobs []keyJob
+	if sharedPassword != "" {
+		jobs = append(jobs, keyJob{password: sharedPassword, dest: &cfg.PSK})
+	}
+	if len(users) > 0 {
+		cfg.Peers = make([]relay.Peer, len(users))
+		for i, u := range users {
+			cfg.Peers[i] = relay.Peer{
+				Name:        u.Name,
+				StreamsOnly: true,
+			}
+			jobs = append(jobs, keyJob{password: u.Password, dest: &cfg.Peers[i].PSK})
+		}
+	}
+
+	if len(jobs) <= 1 {
+		for _, job := range jobs {
+			psk, err := derivePSK(job.password)
+			if err != nil {
+				return err
+			}
+			*job.dest = psk
+		}
+		return nil
+	}
+
+	workers := min(len(jobs), max(runtime.GOMAXPROCS(0), 1))
+	ch := make(chan int, len(jobs))
+	for i := range jobs {
+		ch <- i
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				psk, _ := derivePSK(jobs[idx].password)
+				*jobs[idx].dest = psk
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
 }

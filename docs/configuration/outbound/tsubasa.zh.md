@@ -59,7 +59,7 @@ icon: material/new-box
   "hop": "15m",
   "udp_timeout": "2m",
 
-  ... // 拨号字段（不支持 detour）
+  ... // 标准拨号字段（含 detour；detour 仅支持 transport="udp"）
 }
 ```
 
@@ -81,8 +81,8 @@ icon: material/new-box
 
 底层传输模式：`udp`（默认）、`faketcp` 或 `auto`。
 
-- `udp` 支持全平台（Linux / Windows / macOS / Android），无需特权驱动。
-- `faketcp` / `auto` 在 Linux 需要 `root` 权限，Windows 需要管理员权限及 `WinDivert.dll` / `WinDivert64.sys`，无 root 的 Android 不支持。
+- `udp` 支持全平台（Linux / Windows / macOS / Android），无需特权驱动，且支持 sing-box 原生 `detour`（可经 SOCKS5 / Shadowsocks / VLESS / WireGuard 等支持 UDP 的出站前置转发）。
+- `faketcp` / `auto` 在 Linux 需要 `root` 权限，Windows 需要管理员权限及 `WinDivert.dll` / `WinDivert64.sys`，无 root 的 Android 不支持，且不能与 `detour` 同时使用。
 
 #### obfs / obfs_prefix
 
@@ -98,7 +98,7 @@ icon: material/new-box
 
 #### via
 
-通过 `tsubasa-middle` 中继链转发端到端会话；不支持 sing-box `detour`。
+通过 `tsubasa-middle` 中继链转发端到端会话；若只需经普通代理出站前置，也可直接使用 sing-box 标准 `detour` 字段（`transport: "udp"`）。
 
 #### paths
 
@@ -114,7 +114,7 @@ icon: material/new-box
 
 #### max_rate / stream_window / conn_window / stream_send_buffer
 
-可选流控与内存上限调优：`max_rate` 为比特率字符串（如 `"100M"`、`"1G"`）；其余为字节数（`0` 使用默认值）。
+可选流控与内存上限调优：`max_rate` 为比特率字符串（如 `"100M"`、`"1G"`）；其余为字节数（`0` 使用默认值；Android / iOS 移动端默认自动收紧为 `conn_window=4 MiB`、`stream_window=2 MiB`、`stream_send_buffer=2 MiB` 以避免 VPN 内存超限）。
 
 #### 服务端兼容性
 

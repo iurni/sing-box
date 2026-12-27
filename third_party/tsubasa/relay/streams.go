@@ -792,7 +792,8 @@ type clientStreams struct {
 	token  uint32
 	server string
 	path   streamPaths
-	room   []byte // sendStream's
+	room   []byte   // sendStream's
+	wires  [][]byte // sendStreamBatch's
 }
 
 // streamPaths is the paths a stream connection's packets may go on, each with its
@@ -960,7 +961,7 @@ func (c *Client) streamConn() *clientStreams {
 			return l != nil && l.Has(cap)
 		}
 	}
-	cs.conn = rstream.New(rstream.Config{
+	streamCfg := rstream.Config{
 		Client:    true,
 		Send:      func(path uint8, p []byte, filler bool) error { return c.sendStream(cs, path, p, filler) },
 		Datagrams: func(stream uint64, ps [][]byte) bool { return c.sendDatagrams(cs.token, stream, ps) },
@@ -995,7 +996,13 @@ func (c *Client) streamConn() *clientStreams {
 		Learned:      c.learned[server],
 		Carried:      &c.onStreams,
 		Logf:         c.cfg.logf,
-	})
+	}
+	if c.cfg.carry == nil {
+		streamCfg.SendBatch = func(path uint8, pkts [][]byte, filler []bool) error {
+			return c.sendStreamBatch(cs, path, pkts, filler)
+		}
+	}
+	cs.conn = rstream.New(streamCfg)
 	cs.path.conn.Store(cs.conn)
 	c.streams = cs
 	go func() {
@@ -1054,6 +1061,53 @@ func (c *Client) sendStream(cs *clientStreams, path uint8, p []byte, filler bool
 	}
 	_, err = tun.Write(w)
 	return err
+}
+
+func (c *Client) sendStreamBatch(cs *clientStreams, path uint8, pkts [][]byte, filler []bool) error {
+	now := time.Now()
+	c.lastTX.now()
+	c.mu.Lock()
+	l, tun := c.link, c.tun
+	c.mu.Unlock()
+	if l == nil {
+		return ErrNoStreams
+	}
+	if c.cfg.carry != nil {
+		var firstErr error
+		for i, p := range pkts {
+			if err := c.sendStream(cs, path, p, filler[i]); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+	cs.wires = cs.wires[:0]
+	room := batchRoom.Get().(*[64][2048]byte)
+	defer batchRoom.Put(room)
+	var firstErr error
+	for i, p := range pkts {
+		var b []byte
+		if i < len(room) {
+			b = room[i][:wrapRoom]
+		} else {
+			b = make([]byte, wrapRoom)
+		}
+		w, err := l.AppendStream(b, path, cs.token, p, filler[i], now)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		c.up.Add(uint64(len(p)))
+		cs.wires = append(cs.wires, w)
+	}
+	err := writeBatchPath(tun, cs.wires)
+	clear(cs.wires)
+	if err != nil {
+		return err
+	}
+	return firstErr
 }
 
 // onStream hands a stream packet from the server to the stream connection.

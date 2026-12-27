@@ -114,6 +114,19 @@ type Config struct {
 	// host's traffic into its own tunnel binds its wire to the physical
 	// interface with it, so that the wire never rides in the tunnel.
 	Control func(network, address string, c syscall.RawConn) error
+	// DialWire (Client), if set, opens the connected datagram wire to a server
+	// address (replacing the default UDP dialer so callers such as sing-box can
+	// supply N.Dialer including detour chains, netns, network_strategy, and
+	// ConnectionManager tracking).
+	DialWire func(addr *net.UDPAddr) (net.Conn, error)
+	// SkipWayOut (Client) skips probing the local route/MTU via a dummy UDP
+	// socket (used when DialWire routes through a detour proxy where the local
+	// interface address/MTU of the server IP is meaningless).
+	SkipWayOut bool
+	// NetworkChanges (Client), if set, replaces netcfg.Changes for watching
+	// OS network interface transitions (used on platforms like Android where
+	// sing-box drives updates via InterfaceUpdateListener / HandleInterfaceUpdate).
+	NetworkChanges func(ctx context.Context) <-chan struct{}
 	// Dial (Server), if set, opens what a stream asks for -- network "tcp" or
 	// "udp", addr as the client gave it -- in place of the server's own
 	// dialer and of what that refuses (dialTarget).
@@ -1144,9 +1157,9 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 	}
 	defer untilDone(ctx, conn)()
 	defer untilDone(s.holding, conn)()
-	buf := make([]byte, maxDatagram)
+	reader := newServerPacketReader(conn)
 	for ctx.Err() == nil && s.holding.Err() == nil {
-		n, addr, err := conn.ReadFromUDP(buf)
+		pkt, addr, err := reader.read()
 		if err != nil {
 			if woken(conn, err) == errUpTimeout {
 				continue
@@ -1156,7 +1169,6 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 			}
 			return err
 		}
-		pkt := buf[:n]
 		behind := mimic.IsEarly(pkt)
 		if x := s.cfg.Mesh; x != nil && (x.atDoor(pkt, addr) || x.tookFromTable(pkt, addr.AddrPort())) || s.wasHere(conn, pkt, addr, underTCP) {
 			continue
@@ -2354,6 +2366,9 @@ func (c *Client) Start(ctx context.Context) error {
 	if len(c.servers) > 0 && c.cfg.carry == nil && !node { // a chain's client watches the way for those it carries
 		changes := c.cfg.changes
 		if changes == nil {
+			changes = c.cfg.NetworkChanges
+		}
+		if changes == nil {
 			changes = netcfg.Changes
 		}
 		news = changes(ctx) // from before there is a session: what changes while it is made counts
@@ -2975,6 +2990,26 @@ func (c Config) wayOut(server *net.UDPAddr) (from net.IP, mtu int, err error) {
 	if c.wayOutOf != nil {
 		return c.wayOutOf(server)
 	}
+	if c.SkipWayOut {
+		return nil, 0, nil
+	}
+	if c.DialWire != nil {
+		conn, derr := c.DialWire(server)
+		if derr != nil {
+			return nil, 0, derr
+		}
+		defer conn.Close()
+		if udp, _, _ := unwrapUDPConn(conn, server); udp != nil {
+			if la, ok := udp.LocalAddr().(*net.UDPAddr); ok {
+				return la.IP, routeMTU(udp), nil
+			}
+			return nil, routeMTU(udp), nil
+		}
+		if la, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+			return la.IP, 0, nil
+		}
+		return nil, 0, nil
+	}
 	conn, err := c.dialUDP(server)
 	if err != nil {
 		return nil, 0, err
@@ -3203,6 +3238,22 @@ func (c Config) dialWire(addr *net.UDPAddr) (wireConn, error) {
 		}
 		return dialFakeTCPWire(addr, 5*time.Second, c.synISN(time.Now()))
 	}
+	if c.DialWire != nil {
+		conn, err := c.DialWire(addr)
+		if err != nil {
+			return nil, err
+		}
+		if c.SkipWayOut {
+			return newBatchSock(conn, nil, false, false), nil
+		}
+		udp, canDirectRead, canDirectWrite := unwrapUDPConn(conn, addr)
+		if udp != nil {
+			setUDPBuffers(udp)
+			readInTime(udp)
+			uncut(udp, false)
+		}
+		return newBatchSock(conn, udp, canDirectRead, canDirectWrite), nil
+	}
 	udp, err := c.dialUDP(addr)
 	if err != nil {
 		return nil, err
@@ -3210,7 +3261,7 @@ func (c Config) dialWire(addr *net.UDPAddr) (wireConn, error) {
 	setUDPBuffers(udp) // high-BDP paths need a big socket buffer or bursts drop (inner TCP reads loss)
 	readInTime(udp)
 	uncut(udp, false) // over IPv6 nothing marks a packet, and a look's hello may be longer than a link there takes: see whole
-	return sock{udp}, nil
+	return newBatchSock(udp, udp, true, true), nil
 }
 
 // openFlow opens the flow of a further path of l's session. Under a look it

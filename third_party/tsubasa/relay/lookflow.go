@@ -75,16 +75,18 @@ func (c Config) lookFlow(wc wireConn, to *net.UDPAddr, l *link.Link, path uint8)
 }
 
 func grouped(wc wireConn) wireConn {
-	if udp, ok := wc.(sock); ok {
-		return coalesced(udp)
-	}
-	return wc
+	return coalesced(wc)
 }
 
 // whole is wc for a session that is made, or that opens with nothing long.
 func whole(wc wireConn) wireConn {
-	if udp, ok := wc.(sock); ok {
-		uncut(udp.UDPConn, true) // over IPv4 it is so already (dialWire)
+	switch u := wc.(type) {
+	case sock:
+		uncut(u.UDPConn, true) // over IPv4 it is so already (dialWire)
+	case *batchSock:
+		if u.udp != nil {
+			uncut(u.udp, true)
+		}
 	}
 	return grouped(wc)
 }

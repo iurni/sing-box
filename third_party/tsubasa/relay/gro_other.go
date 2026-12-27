@@ -5,4 +5,4 @@
 package relay
 
 // coalesced is Linux's UDP_GRO; elsewhere datagrams are read one at a time.
-func coalesced(c sock) wireConn { return c }
+func coalesced(c wireConn) wireConn { return c }

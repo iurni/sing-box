@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -24,7 +25,12 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-var _ adapter.Lifecycle = (*Outbound)(nil)
+var (
+	_ adapter.Lifecycle               = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+)
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register(registry, C.TypeTsubasa, NewOutbound)
@@ -40,6 +46,7 @@ type Outbound struct {
 	outbound.Adapter
 	logger         log.ContextLogger
 	network        []string
+	outboundDialer N.Dialer
 	endpoints      []M.Socksaddr
 	alsoTargets    []alsoTarget
 	viaEndpoints   []M.Socksaddr
@@ -55,18 +62,20 @@ type Outbound struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 
+	keepIdle atomic.Bool
+
 	mu           sync.Mutex
 	closed       bool
 	starting     *clientStart
 	client       *relay.Client
 	clientCancel context.CancelFunc
 	app          *nopPacketIO
+	ifaceRunning bool
+	ifacePending bool
+	ifaceWG      sync.WaitGroup
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaOutboundOptions) (adapter.Outbound, error) {
-	if options.Detour != "" {
-		return nil, E.New("tsubasa outbound does not support detour; use via for relay chaining")
-	}
 	endpoints, err := parseServerEndpoints(options.Server, options.ServerPort, options.Servers)
 	if err != nil {
 		return nil, err
@@ -136,7 +145,9 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		}
 	}
 
-	defaultDialer, err := dialer.NewDefault(ctx, options.DialerOptions)
+	// Endpoints are resolved via dnsRouter before dialing, so remoteIsDomain=false
+	// avoids double-wrapping the dialer while preserving DetourDialer / DefaultDialer.
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, false)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +182,15 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	baseCfg.Paths = options.Paths
 	baseCfg.Hop = time.Duration(options.Hop)
 	baseCfg.Rests = true
-	baseCfg.Control = defaultDialer.ControlFunc()
+	baseCfg.SkipWayOut = options.Detour != ""
+	// sing-box drives interface transitions via InterfaceUpdateListener;
+	// avoid spawning netcfg.Changes netlink sockets (blocked on Android SELinux).
+	baseCfg.NetworkChanges = func(context.Context) <-chan struct{} { return nil }
+	if options.Detour == "" {
+		if defaultDialer, ok := outboundDialer.(*dialer.DefaultDialer); ok {
+			baseCfg.Control = defaultDialer.ControlFunc()
+		}
+	}
 	if err := baseCfg.Validate(); err != nil {
 		return nil, E.Cause(err, "invalid tsubasa outbound config")
 	}
@@ -216,6 +235,12 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		}
 	}
 
+	if options.Detour != "" {
+		if baseCfg.Transport != "udp" || (hasVia && hopCfg.Transport != "udp") {
+			return nil, E.New("tsubasa outbound detour requires transport=udp")
+		}
+	}
+
 	keepalive := time.Duration(options.Keepalive)
 	if keepalive < 0 {
 		return nil, E.New("keepalive must not be negative")
@@ -243,10 +268,11 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	networkList := options.Network.Build()
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 
-	return &Outbound{
+	out := &Outbound{
 		Adapter:        outbound.NewAdapterWithDialerOptions(C.TypeTsubasa, tag, networkList, options.DialerOptions),
 		logger:         logger,
 		network:        networkList,
+		outboundDialer: outboundDialer,
 		endpoints:      endpoints,
 		alsoTargets:    alsoTargets,
 		viaEndpoints:   viaEndpoints,
@@ -260,12 +286,26 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		dnsOptions:     dnsOptions,
 		closeCtx:       closeCtx,
 		closeCancel:    closeCancel,
-	}, nil
+	}
+	out.baseCfg.DialWire = out.dialWire
+	if out.hasVia {
+		out.hopCfg.DialWire = out.dialWire
+	}
+	return out, nil
+}
+
+func (o *Outbound) dialWire(addr *net.UDPAddr) (net.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(o.closeCtx, o.connectTimeout)
+	defer cancel()
+	return o.outboundDialer.DialContext(dialCtx, N.NetworkUDP, M.SocksaddrFromNet(addr).Unwrap())
 }
 
 func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
+	}
+	if err := dialer.InitializeDetour(o.outboundDialer); err != nil {
+		return err
 	}
 	scope.Add(o.Close)
 	return nil
@@ -300,7 +340,88 @@ func (o *Outbound) Close() error {
 	if client != nil {
 		client.Wait()
 	}
+	o.ifaceWG.Wait()
 	return nil
+}
+
+func (o *Outbound) InterfaceUpdated(_ context.Context) {
+	o.mu.Lock()
+	if o.closed || o.client == nil {
+		o.mu.Unlock()
+		return
+	}
+	if o.ifaceRunning {
+		o.ifacePending = true
+		o.mu.Unlock()
+		return
+	}
+	o.ifaceRunning = true
+	o.ifaceWG.Add(1)
+	o.mu.Unlock()
+
+	go func() {
+		defer o.ifaceWG.Done()
+		for {
+			o.mu.Lock()
+			if o.closed {
+				o.ifaceRunning = false
+				o.ifacePending = false
+				o.mu.Unlock()
+				return
+			}
+			client := o.client
+			o.ifacePending = false
+			o.mu.Unlock()
+
+			if client != nil {
+				client.HandleInterfaceUpdate()
+			}
+
+			o.mu.Lock()
+			if o.closed || !o.ifacePending {
+				o.ifaceRunning = false
+				o.mu.Unlock()
+				return
+			}
+			o.mu.Unlock()
+		}
+	}()
+}
+
+func (o *Outbound) MultiplexEnabled() bool {
+	return true
+}
+
+func (o *Outbound) SetKeepIdleConnections(keep bool) {
+	o.keepIdle.Store(keep)
+}
+
+func (o *Outbound) CloseIdleConnections() {
+	if o.keepIdle.Load() {
+		return
+	}
+	o.mu.Lock()
+	if o.closed || o.client == nil || o.client.StreamsOpen() > 0 {
+		o.mu.Unlock()
+		return
+	}
+	client := o.client
+	clientCancel := o.clientCancel
+	app := o.app
+	o.client = nil
+	o.clientCancel = nil
+	o.app = nil
+	o.mu.Unlock()
+
+	if clientCancel != nil {
+		clientCancel()
+	}
+	if app != nil {
+		_ = app.Close()
+	}
+	if client != nil {
+		client.Wait()
+	}
 }
 
 func (o *Outbound) ensureClient(ctx context.Context) (*relay.Client, error) {
