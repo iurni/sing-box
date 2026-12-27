@@ -2,7 +2,7 @@ name: Baidu - test and build apps
 
 on:
   push:
-    branches: [codex/baidu]
+    branches: [custom]
     paths:
       - '**.go'
       - 'go.mod'
@@ -15,7 +15,7 @@ on:
       - '.github/baidu-*'
       - '.github/workflows/baidu-*.yml'
   pull_request:
-    branches: [codex/baidu]
+    branches: [custom]
   workflow_dispatch:
     inputs:
       publish_release:

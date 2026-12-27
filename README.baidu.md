@@ -1,6 +1,6 @@
 # 百度 CONNECT 扩展
 
-这是基于 SagerNet/sing-box 的个人 fork，工作分支为 `codex/baidu`。
+这是基于 SagerNet/sing-box 的个人 fork，工作分支为 `custom`。
 它新增 `type: "baidu"` 出站，保留上游内核功能。当前上游稳定版记录在
 [版本标记](.github/baidu-upstream-version) 中。
 

@@ -32,7 +32,7 @@ function fixture(t) {
   git(upstream, 'tag', 'v1.0.0');
   git(root, 'clone', upstream, custom);
   identity(custom);
-  git(custom, 'switch', '-c', 'codex/baidu');
+  git(custom, 'switch', '-c', 'custom');
   mkdirSync(join(custom, '.github'));
   write(custom, VERSION_FILE, 'v1.0.0\n');
   write(custom, 'baidu.txt', 'custom protocol\n');
@@ -42,7 +42,7 @@ function fixture(t) {
   git(custom, 'add', BASELINE_FILE); git(custom, 'commit', '-m', 'Review stable baseline');
   git(root, 'init', '--bare', remote);
   git(custom, 'remote', 'set-url', 'origin', remote);
-  git(custom, 'push', '-u', 'origin', 'codex/baidu');
+  git(custom, 'push', '-u', 'origin', 'custom');
   return { root, upstream, custom, remote, base: git(custom, 'rev-parse', 'HEAD') };
 }
 function nextRelease(f, { conflict = false, tag = 'v1.0.1' } = {}) {
@@ -52,7 +52,7 @@ function nextRelease(f, { conflict = false, tag = 'v1.0.1' } = {}) {
     git(f.custom, 'commit', '-m', 'Custom edit');
     recordBaseline({ cwd: f.custom, upstream: f.upstream });
     git(f.custom, 'add', BASELINE_FILE); git(f.custom, 'commit', '-m', 'Review custom edit');
-    git(f.custom, 'push', 'origin', 'codex/baidu');
+    git(f.custom, 'push', 'origin', 'custom');
     f.base = git(f.custom, 'rev-parse', 'HEAD');
   }
   write(f.upstream, 'upstream.txt', 'next stable\n');
@@ -60,7 +60,7 @@ function nextRelease(f, { conflict = false, tag = 'v1.0.1' } = {}) {
   git(f.upstream, 'commit', '-m', 'Next upstream');
   git(f.upstream, 'tag', tag);
 }
-function remoteHead(f) { return git(f.custom, 'ls-remote', 'origin', 'refs/heads/codex/baidu').split(/\s+/)[0]; }
+function remoteHead(f) { return git(f.custom, 'ls-remote', 'origin', 'refs/heads/custom').split(/\s+/)[0]; }
 function candidate(f) { return prepare({ cwd: f.custom, upstream: f.upstream, tag: 'v1.0.1' }); }
 function receipt(f, state, change = {}) {
   // Stand in for baidu-build.mjs's receipt to exercise publication invariants.
@@ -103,7 +103,7 @@ test('already-current releases do not change the branch or remote', t => {
 test('dry-run fetches official history but does not edit or merge the checkout', t => {
   const f = fixture(t); nextRelease(f);
   assert.equal(prepare({ cwd: f.custom, upstream: f.upstream, tag: 'v1.0.1', dryRun: true }).changed, true);
-  assert.equal(git(f.custom, 'branch', '--show-current'), 'codex/baidu');
+  assert.equal(git(f.custom, 'branch', '--show-current'), 'custom');
   assert.equal(git(f.custom, 'rev-parse', 'HEAD'), f.base);
   assert.equal(readFileSync(join(f.custom, VERSION_FILE), 'utf8'), 'v1.0.0\n');
   assert.equal(git(f.custom, 'status', '--porcelain'), '');
@@ -114,7 +114,7 @@ test('prepare preserves custom code and keeps baidu and the remote unchanged', t
   const f = fixture(t); nextRelease(f);
   const state = candidate(f);
   assert.equal(git(f.custom, 'branch', '--show-current'), state.candidate);
-  assert.equal(git(f.custom, 'rev-parse', 'codex/baidu'), f.base);
+  assert.equal(git(f.custom, 'rev-parse', 'custom'), f.base);
   assert.equal(remoteHead(f), f.base);
   assert.equal(readFileSync(join(f.custom, 'baidu.txt'), 'utf8'), 'custom protocol\n');
   assert.equal(readFileSync(join(f.custom, 'upstream.txt'), 'utf8'), 'next stable\n');
@@ -126,7 +126,7 @@ test('prepare preserves custom code and keeps baidu and the remote unchanged', t
 test('merge conflicts abort and restore the original custom checkout', t => {
   const f = fixture(t); nextRelease(f, { conflict: true });
   assert.throws(() => candidate(f), /conflicts|failed/);
-  assert.equal(git(f.custom, 'branch', '--show-current'), 'codex/baidu');
+  assert.equal(git(f.custom, 'branch', '--show-current'), 'custom');
   assert.equal(git(f.custom, 'rev-parse', 'HEAD'), f.base);
   assert.equal(git(f.custom, 'status', '--porcelain'), '');
   assert.equal(remoteHead(f), f.base);
@@ -142,7 +142,7 @@ test('a stable minor release from a parallel upstream branch still merges shared
   git(f.custom, 'add', VERSION_FILE); git(f.custom, 'commit', '-m', 'Track old stable patch');
   recordBaseline({ cwd: f.custom, upstream: f.upstream });
   git(f.custom, 'add', BASELINE_FILE); git(f.custom, 'commit', '-m', 'Review stable patch');
-  git(f.custom, 'push', 'origin', 'codex/baidu');
+  git(f.custom, 'push', 'origin', 'custom');
   f.base = git(f.custom, 'rev-parse', 'HEAD');
   git(f.upstream, 'switch', '-c', 'next-minor', 'v1.0.0');
   write(f.upstream, 'new-minor.txt', 'next minor\n');
@@ -193,9 +193,9 @@ test('a concurrent human push stops publication rather than overwriting it', t =
   const f = fixture(t); nextRelease(f);
   const state = candidate(f); receipt(f, state);
   const human = join(f.root, 'human');
-  git(f.root, 'clone', '-b', 'codex/baidu', f.remote, human); identity(human);
+  git(f.root, 'clone', '-b', 'custom', f.remote, human); identity(human);
   write(human, 'human.txt', 'preserve this\n');
-  git(human, 'add', '.'); git(human, 'commit', '-m', 'Human changes'); git(human, 'push', 'origin', 'codex/baidu');
+  git(human, 'add', '.'); git(human, 'commit', '-m', 'Human changes'); git(human, 'push', 'origin', 'custom');
   const humanHead = remoteHead(f);
   assert.throws(() => publish({ cwd: f.custom }), /advanced while checks ran/);
   assert.equal(remoteHead(f), humanHead);
@@ -220,7 +220,7 @@ test('dirty or wrong-branch local checkouts stop before preparing a merge', t =>
   assert.equal(remoteHead(f), f.base);
   git(f.custom, 'restore', 'baidu.txt');
   git(f.custom, 'switch', 'stable');
-  assert.throws(() => candidate(f), /baidu branch/);
+  assert.throws(() => candidate(f), /custom branch/);
 });
 
 test('the old core-only success receipt cannot publish without both signed client builds', t => {
@@ -264,7 +264,7 @@ test('reverted testing merge cannot silently suppress a later stable change', t 
   // The reviewed tree after revert is exactly the original baseline.
   assert.equal(git(f.custom, 'status', '--porcelain'), '');
   assert.throws(() => candidate(f), /differs from the independently calculated stable tree/);
-  assert.equal(git(f.custom, 'branch', '--show-current'), 'codex/baidu');
+  assert.equal(git(f.custom, 'branch', '--show-current'), 'custom');
   assert.equal(remoteHead(f), f.base);
 });
 

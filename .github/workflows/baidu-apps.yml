@@ -29,7 +29,7 @@ jobs:
       - name: Check out the trigger source
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         with:
-          ref: ${{ inputs.sync && 'codex/baidu' || github.sha }}
+          ref: ${{ inputs.sync && 'custom' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Use Node 24 for pipeline helpers
@@ -127,7 +127,7 @@ jobs:
     # custom branch and its exact prepared source, never a floating app branch.
     if: >-
       needs.prepare.outputs.changed == 'true' && github.event_name != 'pull_request' &&
-      github.ref == 'refs/heads/codex/baidu' && github.event.repository.default_branch == 'codex/baidu'
+      github.ref == 'refs/heads/custom' && github.event.repository.default_branch == 'custom'
     runs-on: ubuntu-latest
     timeout-minutes: 100
     outputs:
@@ -202,7 +202,7 @@ jobs:
     needs: prepare
     if: >-
       needs.prepare.outputs.changed == 'true' && github.event_name != 'pull_request' &&
-      github.ref == 'refs/heads/codex/baidu' && github.event.repository.default_branch == 'codex/baidu'
+      github.ref == 'refs/heads/custom' && github.event.repository.default_branch == 'custom'
     runs-on: windows-latest
     timeout-minutes: 100
     outputs:
@@ -293,8 +293,8 @@ jobs:
     needs: [prepare, core, android, windows]
     # No always(): a failed/skipped app builder cannot update the branch or Release.
     if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/codex/baidu' &&
-      github.event.repository.default_branch == 'codex/baidu'
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/custom' &&
+      github.event.repository.default_branch == 'custom'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -367,7 +367,7 @@ jobs:
           ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
         run: |
           node tools/baidu-pipeline.mjs verify --directory dist/baidu-release
-          remote_head=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/codex/baidu" --jq '.object.sha')
+          remote_head=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/custom" --jq '.object.sha')
           test "$remote_head" = "$EXPECTED_HEAD"
           node tools/baidu-public-release.mjs dist/baidu-release dist/baidu-public "$APP_VERSION"
           [[ "$ANDROID_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]

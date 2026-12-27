@@ -20,7 +20,7 @@ function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'baidu-pipeline-fixture-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo'); mkdirSync(repo);
-  git(repo, 'init', '-b', 'codex/baidu');
+  git(repo, 'init', '-b', 'custom');
   git(repo, 'config', 'user.name', 'Pipeline fixture');
   git(repo, 'config', 'user.email', 'fixture@example.invalid');
   git(repo, 'config', 'commit.gpgsign', 'false');
@@ -110,14 +110,14 @@ test('an unpushed stable candidate and its state reach a builder without changin
   writeFileSync(join(upstream, 'stable.txt'), 'new official stable\n');
   git(upstream, 'add', '.'); git(upstream, 'commit', '-m', 'Stable update'); git(upstream, 'tag', 'v1.0.1');
   const state = prepare({ cwd: f.repo, tag: 'v1.0.1', upstream });
-  assert.equal(git(f.repo, 'rev-parse', 'codex/baidu'), f.head);
+  assert.equal(git(f.repo, 'rev-parse', 'custom'), f.head);
   const directory = join(f.root, 'candidate');
   const metadata = exportCandidate({ cwd: f.repo, directory, runId: '123', now: 1800000000000 });
   assert.equal(metadata.syncState.mergeCommit, state.mergeCommit);
   importCandidate({ cwd: runner, directory, expectedHead: state.mergeCommit, expectedRunId: '123' });
   assert.equal(git(runner, 'rev-parse', 'HEAD'), state.mergeCommit);
   assert.equal(git(runner, 'branch', '--show-current'), state.candidate);
-  assert.equal(git(runner, 'rev-parse', 'codex/baidu'), f.head);
+  assert.equal(git(runner, 'rev-parse', 'custom'), f.head);
   assert.equal(JSON.parse(readFileSync(join(git(runner, 'rev-parse', '--absolute-git-dir'), 'baidu-sync-state.json'), 'utf8')).base, f.head);
 });
 

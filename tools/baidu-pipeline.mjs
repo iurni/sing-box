@@ -108,7 +108,7 @@ export function importCandidate({ cwd = process.cwd(), directory, expectedHead, 
   if (metadata.syncState) {
     assert.equal(metadata.syncState.branch, TARGET_BRANCH);
     assert.equal(metadata.syncState.mergeCommit, metadata.head);
-    assert.match(metadata.syncState.candidate, /^codex\/baidu-sync\/v\d+\.\d+\.\d+-[a-f0-9]{12}$/);
+    assert.match(metadata.syncState.candidate, /^custom-sync\/v\d+\.\d+\.\d+-[a-f0-9]{12}$/);
     git(cwd, 'switch', '-C', metadata.syncState.candidate, metadata.head);
   } else git(cwd, 'checkout', '--detach', metadata.head);
   const actual = source(cwd);

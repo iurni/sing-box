@@ -2,4 +2,4 @@
 
 Windows：SFW 安装程序；Android：SFA APK；其他文件为命令行核心。
 
-[百度配置](https://github.com/iurni/sing-box/blob/codex/baidu/docs/configuration/outbound/baidu.md) · [mieru 配置](https://github.com/iurni/sing-box/blob/codex/baidu/docs/configuration/outbound/mieru.zh.md)
+[百度配置](https://github.com/iurni/sing-box/blob/custom/docs/configuration/outbound/baidu.md) · [mieru 配置](https://github.com/iurni/sing-box/blob/custom/docs/configuration/outbound/mieru.zh.md)

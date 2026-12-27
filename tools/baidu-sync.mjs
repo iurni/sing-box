@@ -10,7 +10,7 @@ export const VERSION_FILE = '.github/baidu-upstream-version';
 export const BASELINE_FILE = '.github/baidu-stable-baseline.json';
 export const OFFICIAL_REPOSITORY = 'SagerNet/sing-box';
 export const OFFICIAL_URL = 'https://github.com/SagerNet/sing-box.git';
-export const TARGET_BRANCH = 'codex/baidu';
+export const TARGET_BRANCH = 'custom';
 
 export function stableParts(tag) {
   const match = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(tag);
@@ -199,7 +199,7 @@ export function prepare({ cwd = process.cwd(), tag, upstream = OFFICIAL_URL, dry
     output({ changed: true, dry_run: true, tag, previous, base, upstream_commit: releaseCommit });
     return { changed: true, tag, previous, base, releaseCommit };
   }
-  const candidate = `codex/baidu-sync/${tag}-${randomBytes(6).toString('hex')}`;
+  const candidate = `custom-sync/${tag}-${randomBytes(6).toString('hex')}`;
   command('git', ['switch', '-c', candidate], cwd, { inherit: true });
   try {
     command('git', ['merge', '--no-ff', '--no-edit', '-m', `Merge official sing-box ${tag}`, releaseCommit], cwd, { inherit: true });

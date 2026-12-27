@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   pipeline:
-    if: github.repository == 'iurni/sing-box' && github.ref == 'refs/heads/codex/baidu'
+    if: github.repository == 'iurni/sing-box' && github.ref == 'refs/heads/custom'
     uses: ./.github/workflows/baidu-apps.yml
     permissions:
       contents: write

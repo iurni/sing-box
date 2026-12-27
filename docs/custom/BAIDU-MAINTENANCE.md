@@ -1,6 +1,6 @@
 # 百度分支：稳定版同步、Windows GUI 与 Android APK
 
-维护分支和默认分支为 `codex/baidu`。官方稳定版本记录在 `.github/baidu-upstream-version`。自动任务只跟随 `SagerNet/sing-box` 的正式稳定 Release，排除草稿、预发布及非 `vX.Y.Z` 标签。
+维护分支和默认分支为 `custom`。官方稳定版本记录在 `.github/baidu-upstream-version`。自动任务只跟随 `SagerNet/sing-box` 的正式稳定 Release，排除草稿、预发布及非 `vX.Y.Z` 标签。
 
 ## 下载与安装
 
@@ -44,7 +44,7 @@ Windows、Android 的客户端源码固定为候选稳定提交中的 `clients/d
 
 `Baidu - test and build apps` 在维护分支的代码/客户端/构建脚本改变时运行，并上传 Actions 附件，默认不创建 Release。面向维护分支的 pull request 只运行只读核心验证，不取得签名私钥，不运行签名 App 发布。
 
-在该工作流页面点击 Run workflow，选择默认分支 `codex/baidu`，勾选 `publish_release`。它重新完成核心、Windows 和 Android 全部验证，下载本次运行的确切附件，检查提交和校验值，再发布。若远端分支已前进则停止，重新运行即可。Artifacts 默认保留 30 天；候选源码 bundle 保留 3 天。
+在该工作流页面点击 Run workflow，选择默认分支 `custom`，勾选 `publish_release`。它重新完成核心、Windows 和 Android 全部验证，下载本次运行的确切附件，检查提交和校验值，再发布。若远端分支已前进则停止，重新运行即可。Artifacts 默认保留 30 天；候选源码 bundle 保留 3 天。
 
 ## 持久签名材料
 
