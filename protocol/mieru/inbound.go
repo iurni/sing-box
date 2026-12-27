@@ -272,6 +272,12 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 				h.logger.DebugContext(ctx, "failed to read first mieru UDP packet: ", readErr)
 				return
 			}
+			if !firstDest.IsValid() {
+				firstPacket.Release()
+				_ = packetConn.Close()
+				h.logger.DebugContext(ctx, "invalid mieru UDP destination")
+				return
+			}
 			metadata.Destination = firstDest
 			packetConn = bufio.NewCachedPacketConn(packetConn, firstPacket, firstDest)
 		}

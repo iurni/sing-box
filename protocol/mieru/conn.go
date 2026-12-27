@@ -225,10 +225,10 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 		if r.have < 4 {
 			n, err := reader.Read(r.buf[r.have:4])
 			r.have += n
-			if err != nil {
-				return err
-			}
 			if r.have < 4 {
+				if err != nil {
+					return err
+				}
 				continue
 			}
 			if r.buf[0] != mieruconstant.Socks5Version {
@@ -248,29 +248,35 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 				r.headerErr = fmt.Errorf("unrecognized socks5 address type: %d", r.buf[3])
 				return r.headerErr
 			}
+			if err != nil {
+				return err
+			}
 		}
 
 		// Step 2: if ATYP == FQDN, read the 1-byte length prefix.
 		if r.need == 0 {
 			n, err := reader.Read(r.buf[4:5])
 			r.have += n
-			if err != nil {
-				return err
-			}
 			if r.have < 5 {
+				if err != nil {
+					return err
+				}
 				continue
 			}
 			r.need = 5 + int(r.buf[4]) + 2
+			if err != nil {
+				return err
+			}
 		}
 
 		// Step 3: read remaining address + port bytes.
 		if r.have < r.need {
 			n, err := reader.Read(r.buf[r.have:r.need])
 			r.have += n
-			if err != nil {
-				return err
-			}
 			if r.have < r.need {
+				if err != nil {
+					return err
+				}
 				continue
 			}
 		}

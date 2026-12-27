@@ -214,6 +214,38 @@ func (c *mieruUDPClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error)
 	return c.PacketConn.WriteTo(p, addr)
 }
 
+func (c *mieruUDPClientPacketConn) SetReadDeadline(t time.Time) error {
+	expired := !t.IsZero() && !t.After(time.Now())
+	err := c.PacketConn.SetReadDeadline(t)
+	unsupported := false
+	if isUnsupportedDeadlineErr(err) {
+		unsupported = true
+		err = nil
+	}
+	if expired && (unsupported || deadline.NeedAdditionalReadDeadline(c.PacketConn)) {
+		// Upstream mieru's PacketUnderlay.Close() only calls SetReadDeadline(time.Now())
+		// to wake RunEventLoop before RunEventLoop defers Close(). For UDP detours
+		// whose SetReadDeadline cannot interrupt ReadFrom (ws/grpc/h2/mieru/trojan),
+		// close the underlying PacketConn directly so RunEventLoop does not leak.
+		_ = c.PacketConn.Close()
+	}
+	return err
+}
+
+func (c *mieruUDPClientPacketConn) SetDeadline(t time.Time) error {
+	expired := !t.IsZero() && !t.After(time.Now())
+	err := c.PacketConn.SetDeadline(t)
+	unsupported := false
+	if isUnsupportedDeadlineErr(err) {
+		unsupported = true
+		err = nil
+	}
+	if expired && (unsupported || deadline.NeedAdditionalReadDeadline(c.PacketConn)) {
+		_ = c.PacketConn.Close()
+	}
+	return err
+}
+
 func (c *mieruUDPClientPacketConn) Upstream() any {
 	return c.PacketConn
 }

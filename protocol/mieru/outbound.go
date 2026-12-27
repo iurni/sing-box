@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -333,16 +334,19 @@ func (o *Outbound) openSession(ctx context.Context, command byte, destination M.
 		}
 		return nil, nil, err
 	}
+	var keepOnRelease atomic.Bool
 	sessionConn := newMieruSessionConn(rawConn, func() {
-		o.releaseStream(inst, keepSession)
+		o.releaseStream(inst, keepOnRelease.Load())
 	})
 	if !o.earlyHandshake {
 		if err := doStandardHandshake(ctx, sessionConn, reqBytes); err != nil {
 			_ = sessionConn.Close()
 			return nil, nil, err
 		}
+		keepOnRelease.Store(keepSession)
 		return sessionConn, nil, nil
 	}
+	keepOnRelease.Store(keepSession)
 	return sessionConn, reqBytes, nil
 }
 

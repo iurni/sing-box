@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -562,6 +563,47 @@ func TestMieruEarlyConnClientFirstServerFirstAndPartialReply(t *testing.T) {
 			t.Fatal("expected error for non-zero SOCKS5 reply")
 		}
 	})
+
+	t.Run("server_socks5_reply_with_eof", func(t *testing.T) {
+		var rErr socks5ResponseReader
+		err := rErr.readFrom(&eofAtEndReader{data: []byte{0x05, mieruconstant.Socks5ReplyConnectionRefused, 0x00, 0x01, 0, 0, 0, 0, 0, 0}})
+		if err == nil || !strings.Contains(err.Error(), "socks5 error code 5") {
+			t.Fatalf("readFrom error reply with EOF = %v, want socks5 error code 5", err)
+		}
+
+		var rFQDNErr socks5ResponseReader
+		err = rFQDNErr.readFrom(&eofAtEndReader{data: []byte{0x05, mieruconstant.Socks5ReplyHostUnreachable, 0x00, mieruconstant.Socks5FQDNAddress, 0x01, 'a', 0, 0}})
+		if err == nil || !strings.Contains(err.Error(), "socks5 error code 4") {
+			t.Fatalf("readFrom FQDN error reply with EOF = %v, want socks5 error code 4", err)
+		}
+
+		var rBadVer socks5ResponseReader
+		err = rBadVer.readFrom(&eofAtEndReader{data: []byte{0x04, 0x00, 0x00, 0x01}})
+		if err == nil || !strings.Contains(err.Error(), "invalid socks5 version: 4") {
+			t.Fatalf("readFrom bad version with EOF = %v, want invalid socks5 version: 4", err)
+		}
+
+		var rOK socks5ResponseReader
+		if err := rOK.readFrom(&eofAtEndReader{data: []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}}); err != nil || !rOK.done {
+			t.Fatalf("readFrom success reply with EOF = (%v, done=%v), want (nil, true)", err, rOK.done)
+		}
+	})
+}
+
+type eofAtEndReader struct {
+	data []byte
+}
+
+func (r *eofAtEndReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 func TestMieruEarlyPacketConnRoundTripAndClose(t *testing.T) {
@@ -2342,6 +2384,214 @@ func TestMieruInboundUDPAssociateUnspecifiedDestResolvesFromFirstPacket(t *testi
 			t.Fatalf("len(router.udpMetas) = %d after closed empty UDP session, want %d", gotCount, len(cases))
 		}
 	})
+
+	// A malformed first UDP datagram with an invalid destination (empty FQDN)
+	// must be rejected before routing instead of forwarding an invalid address.
+	t.Run("invalid_first_packet_dest", func(t *testing.T) {
+		conn, cleanup := dialRawSession(t)
+		defer cleanup()
+		defer conn.Close()
+
+		req, err := encodeSocks5Request(mieruconstant.Socks5UDPAssociateCmd, M.SocksaddrFrom(netip.IPv4Unspecified(), 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := doStandardHandshake(context.Background(), conn, req); err != nil {
+			t.Fatalf("UDP ASSOCIATE handshake: %v", err)
+		}
+		// Raw mieru UDP frame: prefix(0x00) + len(10) + RSV/FRAG(0,0,0) + ATYP_FQDN(3) + len(0) + port(0,0) + "bad" + suffix(0xff).
+		rawFrame := []byte{0x00, 0x00, 10, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'b', 'a', 'd', 0xff}
+		if _, err := conn.Write(rawFrame); err != nil {
+			t.Fatalf("write invalid first packet: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Read(make([]byte, 16)); err == nil {
+			t.Fatal("expected inbound to close session on invalid first UDP packet destination")
+		}
+
+		router.mu.Lock()
+		gotCount := len(router.udpMetas)
+		router.mu.Unlock()
+		if gotCount != len(cases) {
+			t.Fatalf("len(router.udpMetas) = %d after invalid first UDP packet, want %d", gotCount, len(cases))
+		}
+	})
+}
+
+type blockingMockPacketConn struct {
+	deadlineErr    error
+	needAdditional bool
+	closeOnce      sync.Once
+	closedCh       chan struct{}
+	closed         atomic.Bool
+}
+
+func newBlockingMockPacketConn(deadlineErr error, needAdditional bool) *blockingMockPacketConn {
+	return &blockingMockPacketConn{
+		deadlineErr:    deadlineErr,
+		needAdditional: needAdditional,
+		closedCh:       make(chan struct{}),
+	}
+}
+
+func (c *blockingMockPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closedCh
+	return 0, nil, net.ErrClosed
+}
+
+func (c *blockingMockPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return len(p), nil
+}
+
+func (c *blockingMockPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.closedCh)
+	})
+	return nil
+}
+
+func (c *blockingMockPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *blockingMockPacketConn) SetDeadline(time.Time) error      { return c.deadlineErr }
+func (c *blockingMockPacketConn) SetReadDeadline(time.Time) error  { return c.deadlineErr }
+func (c *blockingMockPacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *blockingMockPacketConn) NeedAdditionalReadDeadline() bool { return c.needAdditional }
+
+func TestMieruUDPClientPacketConnUnsupportedDeadlineAndTeardown(t *testing.T) {
+	expected := netip.MustParseAddrPort("127.0.0.1:9000")
+
+	for _, tc := range []struct {
+		name           string
+		deadlineErr    error
+		needAdditional bool
+		useSetDeadline bool
+		wantClosed     bool
+	}{
+		{"os_err_invalid_read_deadline", os.ErrInvalid, false, false, true},
+		{"err_unsupported_read_deadline", errors.ErrUnsupported, false, false, true},
+		{"os_err_invalid_set_deadline", os.ErrInvalid, false, true, true},
+		{"need_additional_read_deadline", nil, true, false, true},
+		{"normal_udp_socket_not_closed", nil, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := newBlockingMockPacketConn(tc.deadlineErr, tc.needAdditional)
+			defer inner.Close()
+			wrapped := newMieruUDPClientPacketConn(inner, expected, expected)
+
+			// Future read deadline (used by PacketUnderlay.readOneSegment) must never close.
+			if err := wrapped.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+				t.Fatalf("future SetReadDeadline: %v", err)
+			}
+			if inner.closed.Load() {
+				t.Fatal("future SetReadDeadline unexpectedly closed underlying PacketConn")
+			}
+
+			readDone := make(chan error, 1)
+			if tc.wantClosed {
+				go func() {
+					_, _, rErr := wrapped.ReadFrom(make([]byte, 16))
+					readDone <- rErr
+				}()
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			// Expired deadline (used by PacketUnderlay.Close) must wake RunEventLoop
+			// by closing underlying PacketConn when unsupported or NeedAdditionalReadDeadline.
+			if tc.useSetDeadline {
+				if err := wrapped.SetDeadline(time.Now()); err != nil {
+					t.Fatalf("expired SetDeadline: %v", err)
+				}
+			} else {
+				if err := wrapped.SetReadDeadline(time.Now()); err != nil {
+					t.Fatalf("expired SetReadDeadline: %v", err)
+				}
+			}
+
+			if got := inner.closed.Load(); got != tc.wantClosed {
+				t.Fatalf("inner.closed = %v, want %v", got, tc.wantClosed)
+			}
+			if tc.wantClosed {
+				select {
+				case rErr := <-readDone:
+					if rErr == nil {
+						t.Fatal("expected error from unblocked ReadFrom")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("ReadFrom did not unblock on expired deadline")
+				}
+			}
+		})
+	}
+}
+
+func TestMieruStandardHandshakeFailureReleasesIdleMux(t *testing.T) {
+	logger := log.NewNOPFactory().NewLogger("mieru-std-hs-fail")
+	port := allocFreeLoopbackPort(t, "TCP")
+
+	us := mieruserver.NewServer()
+	if err := us.Store(&mieruserver.ServerConfig{
+		Config: &mierupb.ServerConfig{
+			ListenIPAddress: proto.String("127.0.0.1"),
+			PortBindings: []*mierupb.PortBinding{{
+				Port:     proto.Int32(int32(port)),
+				Protocol: mierupb.TransportProtocol_TCP.Enum(),
+			}},
+			Users: []*mierupb.User{{Name: proto.String("alice"), Password: proto.String("secret-password")}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := us.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer us.Stop()
+
+	go func() {
+		for {
+			conn, _, aErr := us.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				resp := &mierumodel.Response{
+					Reply:    mieruconstant.Socks5ReplyConnectionRefused,
+					BindAddr: mierumodel.AddrSpec{IP: net.IPv4zero, Port: 0},
+				}
+				_ = resp.WriteToSocks5(c)
+			}(conn)
+		}
+	}()
+
+	outRaw, err := NewOutbound(context.Background(), nil, logger, "mieru-out", option.MieruOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: port},
+		Transport:     "TCP",
+		UserName:      "alice",
+		Password:      "secret-password",
+		HandshakeMode: "HANDSHAKE_STANDARD",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := outRaw.(*Outbound)
+	defer out.Close()
+	out.SetKeepIdleConnections(false)
+
+	warmCtx := adapter.ContextWithKeepSession(context.Background())
+	if _, err := out.DialContext(warmCtx, N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 8080)); err == nil {
+		t.Fatal("expected DialContext to fail on SOCKS5 ConnectionRefused")
+	}
+
+	// Because the warmup handshake failed on an unreferenced outbound (closeIdle=true),
+	// releaseStream must tear down the idle mux immediately rather than keeping it alive.
+	deadlineAt := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineAt) {
+		if !out.hasActiveMux() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("idle mux remained active after failed HANDSHAKE_STANDARD warmup probe")
 }
 
 type discardStreamConn struct{}
