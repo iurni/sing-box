@@ -36,7 +36,7 @@ Windows、Android 的客户端源码固定为候选稳定提交中的 `clients/d
 
 `.github/baidu-stable-baseline.json` 锁定已审查提交相对版本标记对应上游稳定提交的完整 Git 差异。每次检查（包括认为已是最新版时）都会先验证锁；任何新增的 fork 修改、残留 testing 内容或被移动的上游标签都会让同步停止。锁是维护者审查记录，不是数字签名：随意重录锁会把未经审查的变化也认可。
 
-有意修改 fork 时，先提交代码；审查版本标记所指上游版本与 HEAD 的完整差异，确认只包含期望的定制，再运行 `node tools/baidu-sync.mjs --record-baseline` 并提交生成的锁。必须在干净 checkout 执行。自动更新成功时，工作流会将新版本的锁包含在同一候选提交中。普通构建也会检查基线：手动修改源码后若忘记更新锁，构建会立即报告，避免等到定时同步才发现。可在干净 checkout 运行 `node tools/baidu-sync.mjs --check-baseline` 单独检查。
+有意修改 fork 时，先提交代码；审查版本标记所指上游版本与 HEAD 的完整差异，确认只包含期望的定制，再运行 `go -C tools run ./cmd/baiductl sync --record-baseline` 并提交生成的锁。必须在干净 checkout 执行。自动更新成功时，工作流会将新版本的锁包含在同一候选提交中。普通构建也会检查基线：手动修改源码后若忘记更新锁，构建会立即报告，避免等到定时同步才发现。可在干净 checkout 运行 `go -C tools run ./cmd/baiductl sync --check-baseline` 单独检查。
 
 由于旧历史曾合入过 testing 后又恢复稳定版，单靠 Git 的常规 merge-base 可能跳过已回退的上游修改。同步时会独立以记录的稳定版为参考计算三方合并树，并与常规合并结果逐字节比较；冲突或不一致就停止，不更新分支或发布。此保护不自动修复不一致，需维护者核对后手工构造正确候选。基线只能保证与已审查内容一致，不能代替代码审查、测试或真实网络验证。
 
@@ -61,19 +61,19 @@ Windows、Android 的客户端源码固定为候选稳定提交中的 `clients/d
 
 ## 本地检查
 
-在干净维护分支用 Git、Node 24 以上及已登录的 GitHub CLI 查询：
+在干净维护分支用 Git、Go 1.24 以上及已登录的 GitHub CLI 查询：
 
 ```sh
-node tools/baidu-sync.mjs --dry-run
+go -C tools run ./cmd/baiductl sync --dry-run
 ```
 
 它只获取官方历史并验证版本关系，不合并、不推送。隔离 Git 测试不访问用户远端：
 
 ```sh
-node --test tools/baidu-sync.test.mjs tools/baidu-pipeline.test.mjs
+go -C tools test -race ./...
 ```
 
-`node tools/baidu-build.mjs` 仅进行 Linux amd64 环境的核心测试和三平台核心交叉编译，其 schema 1 验证记录不足以批准发布。完整 App 构建及总验证由 `baidu-apps.yml` 在 Ubuntu 和 Windows 原生 runner 执行。
+`go -C tools run ./cmd/baiductl build` 仅进行 Linux amd64 环境的核心测试和三平台核心交叉编译，其 schema 1 验证记录不足以批准发布。完整 App 构建及总验证由 `baidu-apps.yml` 在 Ubuntu 和 Windows 原生 runner 执行。
 
 核心包功能标签和链接参数从候选上游的 release 文件读取；Windows daemon 沿用客户端所需标签，Android libbox 沿用官方 Android 构建路径。根模块测试范围与上游 `.github/workflows/test.yml` 相同；独立 `test/` Docker 集成模块不包含在本维护任务中。
 

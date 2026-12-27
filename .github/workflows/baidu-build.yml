@@ -10,8 +10,7 @@ on:
       - 'release/**'
       - 'clients/**'
       - '.gitmodules'
-      - 'tools/baidu-*'
-      - 'tools/fixtures/**'
+      - 'tools/**'
       - '.github/baidu-*'
       - '.github/workflows/baidu-*.yml'
   pull_request:

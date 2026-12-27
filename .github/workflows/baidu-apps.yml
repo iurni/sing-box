@@ -32,13 +32,14 @@ jobs:
           ref: ${{ inputs.sync && 'custom' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Use Node 24 for pipeline helpers
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Use Go for pipeline helpers
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          node-version: '24'
+          go-version-file: go.mod
+          cache: false
       - name: Check the reviewed stable baseline for ordinary builds
         if: ${{ !inputs.sync }}
-        run: node tools/baidu-sync.mjs --check-baseline
+        run: go -C tools run ./cmd/baiductl sync --check-baseline
       - name: Prepare a stable candidate without pushing
         id: merge
         if: inputs.sync
@@ -47,7 +48,7 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          node tools/baidu-sync.mjs --prepare
+          go -C tools run ./cmd/baiductl sync --prepare
       - name: Decide whether all builders are needed
         id: decision
         env:
@@ -62,7 +63,7 @@ jobs:
       - name: Export the exact committed source for every builder
         id: bundle
         if: steps.decision.outputs.changed == 'true'
-        run: node tools/baidu-pipeline.mjs export --directory "$RUNNER_TEMP/baidu-candidate"
+        run: go -C tools run ./cmd/baiductl pipeline export --directory "$RUNNER_TEMP/baidu-candidate"
       - name: Upload the candidate and its source identity
         id: upload
         if: steps.decision.outputs.changed == 'true'
@@ -88,9 +89,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Use Go for candidate import
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          node-version: '24'
+          go-version-file: go.mod
+          cache: false
       - name: Download this run's prepared source
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -100,18 +103,18 @@ jobs:
       - name: Import and verify the exact candidate
         env:
           EXPECTED_HEAD: ${{ needs.prepare.outputs.source_sha }}
-        run: node tools/baidu-pipeline.mjs import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
+        run: go -C tools run ./cmd/baiductl pipeline import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
       - name: Set up the merged core's Go toolchain
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install loopback and packaging tools
+      - name: Install loopback capture tool
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends tcpdump zip
+          sudo apt-get install -y --no-install-recommends tcpdump
       - name: Test the core and build the three CLI packages
-        run: node tools/baidu-build.mjs
+        run: go -C tools run ./cmd/baiductl build
       - name: Upload validated core packages
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -137,9 +140,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Use Go for candidate import and requirements
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          node-version: '24'
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
@@ -148,10 +153,10 @@ jobs:
       - name: Import and verify the exact candidate
         env:
           EXPECTED_HEAD: ${{ needs.prepare.outputs.source_sha }}
-        run: node tools/baidu-pipeline.mjs import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
+        run: go -C tools run ./cmd/baiductl pipeline import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
       - name: Read the pinned official client's Android requirements
         id: android-sdk
-        run: node tools/baidu-android-build.mjs requirements
+        run: go -C tools run ./cmd/baiductl android requirements
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ steps.android-sdk.outputs.go_version }}
@@ -178,7 +183,7 @@ jobs:
       - name: Check the Android packaging fixtures
         run: |
           kotlinc -version
-          node --test tools/baidu-android-build.test.mjs
+          go -C tools test -count=1 ./internal/android
       - name: Build, sign, and verify the arm64-v8a APK
         env:
           BAIDU_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -188,7 +193,7 @@ jobs:
           BAIDU_ANDROID_KEY_ALIAS: ${{ secrets.BAIDU_ANDROID_KEY_ALIAS }}
           BAIDU_ANDROID_KEY_PASSWORD: ${{ secrets.BAIDU_ANDROID_KEY_PASSWORD }}
           BAIDU_ANDROID_CERT_SHA256: ${{ vars.BAIDU_ANDROID_CERT_SHA256 }}
-        run: node tools/baidu-android-build.mjs
+        run: go -C tools run ./cmd/baiductl android build
       - name: Upload only the checked APK and provenance
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -212,9 +217,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Use Go for candidate import and client preparation
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          node-version: '24'
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
@@ -223,20 +230,22 @@ jobs:
       - name: Import and verify the exact candidate
         env:
           EXPECTED_HEAD: ${{ needs.prepare.outputs.source_sha }}
-        run: node tools/baidu-pipeline.mjs import --directory "$env:RUNNER_TEMP/baidu-candidate" --expected-head "$env:EXPECTED_HEAD" --expected-run-id "$env:GITHUB_RUN_ID"
+        run: go -C tools run ./cmd/baiductl pipeline import --directory "$env:RUNNER_TEMP/baidu-candidate" --expected-head "$env:EXPECTED_HEAD" --expected-run-id "$env:GITHUB_RUN_ID"
       - name: Initialize the pinned desktop client and its dashboard
         run: git submodule update --init --recursive clients/desktop
       - name: Check the Windows packaging fixtures against pristine sources
-        run: node --test tools/baidu-windows-client.test.mjs
+        run: go -C tools test -count=1 ./internal/winclient
       - name: Prepare the custom Windows client and read its toolchain
         id: desktop
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
-        run: node tools/baidu-windows-client.mjs prepare --version "$env:APP_VERSION"
+        run: go -C tools run ./cmd/baiductl windows prepare --version "$env:APP_VERSION"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ steps.desktop.outputs.go_version }}
           cache: true
+      - name: Run Windows process searcher and winsock unit tests
+        run: go test -v -count=1 ./common/process ./common/winsock
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ steps.desktop.outputs.node_version }}
@@ -255,11 +264,11 @@ jobs:
           BAIDU_WINDOWS_CERT_SHA256: ${{ vars.BAIDU_WINDOWS_CERT_SHA256 }}
         run: ./tools/baidu-windows-signing.ps1
       - name: Build the Windows amd64 installer
-        run: node tools/baidu-windows-client.mjs build
+        run: go -C tools run ./cmd/baiductl windows build
       - name: Verify executable architecture, custom core, and signatures
         env:
           BAIDU_WINDOWS_CERT_SHA256: ${{ vars.BAIDU_WINDOWS_CERT_SHA256 }}
-        run: node tools/baidu-windows-client.mjs verify
+        run: go -C tools run ./cmd/baiductl windows verify
       - name: Test signed Windows installation, update, and uninstall
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -307,9 +316,11 @@ jobs:
           fetch-depth: 0
           # Only this trusted job gets Git credentials for the final normal push.
           persist-credentials: true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Use Go for pipeline helpers
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          node-version: '24'
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
@@ -318,7 +329,7 @@ jobs:
       - name: Import the same source that every builder verified
         env:
           EXPECTED_HEAD: ${{ needs.prepare.outputs.source_sha }}
-        run: node tools/baidu-pipeline.mjs import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
+        run: go -C tools run ./cmd/baiductl pipeline import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.core.outputs.artifact_id }}
@@ -340,7 +351,7 @@ jobs:
           BAIDU_WINDOWS_CERT_SHA256: ${{ vars.BAIDU_WINDOWS_CERT_SHA256 }}
           BAIDU_ANDROID_CERT_SHA256: ${{ vars.BAIDU_ANDROID_CERT_SHA256 }}
         run: |
-          node tools/baidu-pipeline.mjs collect \
+          go -C tools run ./cmd/baiductl pipeline collect \
             --core-directory dist/baidu-receipts/core \
             --android-directory dist/baidu-receipts/android \
             --windows-directory dist/baidu-receipts/windows \
@@ -355,7 +366,7 @@ jobs:
           retention-days: 30
       - name: Advance the branch after every core and app build passes
         if: inputs.sync
-        run: node tools/baidu-sync.mjs --publish
+        run: go -C tools run ./cmd/baiductl sync --publish
       - name: Publish checked installers and CLI archives
         if: inputs.publish_release
         env:
@@ -366,10 +377,10 @@ jobs:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
         run: |
-          node tools/baidu-pipeline.mjs verify --directory dist/baidu-release
+          go -C tools run ./cmd/baiductl pipeline verify --directory dist/baidu-release
           remote_head=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/custom" --jq '.object.sha')
           test "$remote_head" = "$EXPECTED_HEAD"
-          node tools/baidu-public-release.mjs dist/baidu-release dist/baidu-public "$APP_VERSION"
+          go -C tools run ./cmd/baiductl release dist/baidu-release dist/baidu-public "$APP_VERSION"
           [[ "$ANDROID_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
           test "$ANDROID_VERSION_CODE" -le 2147483647
           cp docs/custom/RELEASE-NOTES.md "$RUNNER_TEMP/release-notes.md"

@@ -46,12 +46,12 @@ these are Go 1.26.8, Node 26.7.0, and pnpm 11.13.0.
 
 ```powershell
 git submodule update --init --recursive clients/desktop
-node tools/baidu-windows-client.mjs prepare --version 1.14.3-baidu.123
+go -C tools run ./cmd/baiductl windows prepare --version 1.14.3-baidu.123
 # Set up Go/Node/pnpm versions emitted by prepare and Rust/MSVC above.
 # Inject signing secrets and the public fingerprint as environment variables.
 pwsh -NoProfile -File tools/baidu-windows-signing.ps1
-node tools/baidu-windows-client.mjs build
-node tools/baidu-windows-client.mjs verify
+go -C tools run ./cmd/baiductl windows build
+go -C tools run ./cmd/baiductl windows verify
 ```
 
 Preparation refuses mismatched client commits or changed upstream patch anchors.
