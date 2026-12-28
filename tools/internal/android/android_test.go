@@ -390,12 +390,20 @@ func TestValidateNativeCore(t *testing.T) {
 }
 
 func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
-	shortcutsPath := filepath.Join(repoRoot(t), "clients", "android", "app", "src", "main", "res", "xml", "shortcuts.xml")
-	rawShortcuts, err := os.ReadFile(shortcutsPath)
-	if err != nil {
-		t.Fatalf("read shortcuts.xml: %v", err)
+	upstreamShortcuts := `<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="toggle">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="io.nekohasekai.sfa.ui.ShortcutActivity"
+            android:targetPackage="io.nekohasekai.sfa" />
+    </shortcut>
+</shortcuts>
+`
+	if rawShortcuts, err := os.ReadFile(filepath.Join(repoRoot(t), "clients", "android", "app", "src", "main", "res", "xml", "shortcuts.xml")); err == nil {
+		upstreamShortcuts = string(rawShortcuts)
 	}
-	patchedShortcuts, err := OverlayShortcuts(string(rawShortcuts))
+	patchedShortcuts, err := OverlayShortcuts(upstreamShortcuts)
 	if err != nil {
 		t.Fatalf("OverlayShortcuts: %v", err)
 	}
@@ -405,13 +413,29 @@ func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
 	if strings.Contains(patchedShortcuts, `android:targetPackage="io.nekohasekai.sfa"`) {
 		t.Fatal("shortcuts.xml still references official package")
 	}
-
-	vendorPath := filepath.Join(repoRoot(t), "clients", "android", "app", "src", "other", "java", "io", "nekohasekai", "sfa", "vendor", "Vendor.kt")
-	rawVendor, err := os.ReadFile(vendorPath)
-	if err != nil {
-		t.Fatalf("read Vendor.kt: %v", err)
+	if _, err := OverlayShortcuts(patchedShortcuts); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
+		t.Fatalf("expected drift error on re-applying shortcuts overlay, got %v", err)
 	}
-	patchedVendor, err := OverlayVendorUpdateSources(string(rawVendor))
+
+	upstreamVendor := `package io.nekohasekai.sfa.vendor
+object Vendor : VendorInterface {
+    override val updateSources = listOf(UpdateSource.GITHUB, UpdateSource.FDROID)
+
+    override fun checkUpdateAsync(): UpdateInfo? = when (UpdateSource.fromString(Settings.updateSource)) {
+        UpdateSource.FDROID -> checkFDroidUpdate(Application.application)
+        UpdateSource.GITHUB -> {
+            val track = UpdateTrack.fromString(Settings.updateTrack)
+            GitHubUpdateChecker().use { checker ->
+                checker.checkUpdate(track, Settings.githubToken)
+            }
+        }
+    }
+}
+`
+	if rawVendor, err := os.ReadFile(filepath.Join(repoRoot(t), "clients", "android", "app", "src", "other", "java", "io", "nekohasekai", "sfa", "vendor", "Vendor.kt")); err == nil {
+		upstreamVendor = string(rawVendor)
+	}
+	patchedVendor, err := OverlayVendorUpdateSources(upstreamVendor)
 	if err != nil {
 		t.Fatalf("OverlayVendorUpdateSources: %v", err)
 	}
@@ -420,6 +444,9 @@ func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
 	}
 	if strings.Contains(patchedVendor, "checkFDroidUpdate(") {
 		t.Fatal("Vendor.kt still invokes checkFDroidUpdate")
+	}
+	if _, err := OverlayVendorUpdateSources(patchedVendor); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
+		t.Fatalf("expected drift error on re-applying Vendor.kt overlay, got %v", err)
 	}
 }
 
