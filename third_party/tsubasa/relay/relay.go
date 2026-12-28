@@ -2332,7 +2332,7 @@ func (c *Client) Start(ctx context.Context) error {
 	if !c.started.CompareAndSwap(false, true) {
 		return errors.New("relay: client already started")
 	}
-	c.cfg.gone, c.cfg.back = c.lost, c.awake.Tell
+	c.cfg.gone, c.cfg.back = func(l *link.Link) { c.lost(ctx, l) }, c.awake.Tell
 	if c.cfg.Hellos == nil {
 		c.cfg.Hellos = new(Hellos)
 	}
@@ -3150,11 +3150,25 @@ func dialFirstCtx(ctx context.Context, to []*net.UDPAddr, cfg Config, obf *obfs.
 	// Before anything else crosses: the keys that do not rest on X25519 alone, if they did
 	// not come with the handshake.
 	answered, whole := time.Now(), sess.Upgraded()
+	var stopPQ func() bool
+	if ctx != nil && !whole {
+		if ctx.Err() != nil {
+			_ = tun.Close()
+			return nil, nil, nil, ctx.Err()
+		}
+		stopPQ = context.AfterFunc(ctx, func() {
+			_ = tun.Close()
+		})
+	}
 	err = upgradeLink(pqIO{
 		read:     tun.Read,
 		write:    func(b []byte) error { _, err := tun.Write(b); return err },
 		deadline: tun.SetReadDeadline,
 	}, l, rtt)
+	if stopPQ != nil && !stopPQ() {
+		_ = tun.Close()
+		return nil, nil, nil, ctx.Err()
+	}
 	if err != nil {
 		tun.Close()
 		return nil, nil, nil, err
@@ -3330,12 +3344,19 @@ func (c Config) openFlow(addr *net.UDPAddr, l *link.Link, path uint8, obf *obfs.
 }
 
 func (c *Client) handshake() error {
+	if c.shut {
+		return net.ErrClosed
+	}
 	c.mu.Lock()
 	idx := c.serverIdx
 	c.mu.Unlock()
 	d := c.dialServer(idx, nil)
 	if d.err != nil {
 		return d.err
+	}
+	if c.shut {
+		_ = d.tun.Close()
+		return net.ErrClosed
 	}
 	c.install(d)
 	return nil
@@ -3677,18 +3698,37 @@ func (c *Client) drainOld(w wireConn, l *link.Link) {
 
 // reconnect re-handshakes. It is serialized and skips if a handshake landed
 // very recently, so that two that find the wire gone do not both connect.
-func (c *Client) reconnect() {
+func (c *Client) reconnect(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	c.hsMu.Lock()
+	shut := c.shut
+	c.mu.Lock()
+	fresh := time.Since(c.lastHS) < 1500*time.Millisecond
+	idx := c.serverIdx
+	c.mu.Unlock()
+	c.hsMu.Unlock()
+	if shut || fresh {
+		return
+	}
+	d := c.dialServerContext(ctx, idx, nil)
+	if d.err != nil {
+		if ctx == nil || ctx.Err() == nil {
+			c.cfg.logf("reconnect: %v", d.err)
+		}
+		return
+	}
 	c.hsMu.Lock()
 	defer c.hsMu.Unlock()
 	c.mu.Lock()
-	fresh := time.Since(c.lastHS) < 1500*time.Millisecond
+	fresh = time.Since(c.lastHS) < 1500*time.Millisecond
 	c.mu.Unlock()
-	if fresh {
+	if c.shut || (ctx != nil && ctx.Err() != nil) || fresh {
+		_ = d.tun.Close()
 		return
 	}
-	if err := c.handshake(); err != nil {
-		c.cfg.logf("reconnect: %v", err)
-	}
+	c.install(d)
 }
 
 // failoverLoop answers a session found silent (answerSilence).
@@ -3958,7 +3998,7 @@ func (c *Client) pumpLocal(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				c.reconnect()
+				c.reconnect(ctx)
 				break
 			}
 		}
@@ -4054,7 +4094,7 @@ func (c *Client) pumpWire(ctx context.Context) {
 			case <-time.After(200 * time.Millisecond):
 			}
 			if c.cfg.further == nil {
-				c.reconnect()
+				c.reconnect(ctx)
 			}
 			continue
 		}
@@ -4273,7 +4313,7 @@ func (c *Client) watchWayOut(ctx context.Context, news <-chan struct{}) {
 			c.size(l, tun, false)
 			continue
 		}
-		c.reconnect()
+		c.reconnect(ctx)
 		again = time.After(time.Second) // to see that there is one: none is made right after another
 	}
 }
@@ -4320,7 +4360,7 @@ func (c *Client) hopLoop(ctx context.Context) {
 			}
 		}
 		if !rested || !c.endFlows() {
-			c.reconnect()
+			c.reconnect(ctx)
 		}
 	}
 }

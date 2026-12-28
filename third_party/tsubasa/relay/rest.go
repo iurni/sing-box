@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"context"
 	"math"
 	mrand "math/rand/v2"
 	"net"
@@ -344,16 +345,36 @@ func (c *Client) restStreams() {
 }
 
 // lost makes a new session in place of l, which the server does not have any more.
-func (c *Client) lost(l *link.Link) {
+func (c *Client) lost(ctx context.Context, l *link.Link) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	c.hsMu.Lock()
-	defer c.hsMu.Unlock()
-	if c.currentLink() != l {
-		return // there is another already
+	if c.shut || c.currentLink() != l {
+		c.hsMu.Unlock()
+		return // already shut down or there is another already
 	}
+	c.mu.Lock()
+	idx := c.serverIdx
+	c.mu.Unlock()
+	c.hsMu.Unlock()
+
 	c.cfg.logf("the server has not kept session %d: a new one", l.ID())
-	if err := c.handshake(); err != nil { // however new the one that is gone (reconnect)
-		c.cfg.logf("reconnect: %v", err)
+	d := c.dialServerContext(ctx, idx, nil)
+	if d.err != nil {
+		if ctx == nil || ctx.Err() == nil {
+			c.cfg.logf("reconnect: %v", d.err)
+		}
+		return
 	}
+	c.hsMu.Lock()
+	if c.shut || (ctx != nil && ctx.Err() != nil) || c.currentLink() != l {
+		c.hsMu.Unlock()
+		_ = d.tun.Close()
+		return
+	}
+	c.install(d)
+	c.hsMu.Unlock()
 	c.sendAgain()
 }
 

@@ -1464,6 +1464,86 @@ func TestTsubasaOfflineInterfaceUpdateCloseDoesNotStall(t *testing.T) {
 	}
 }
 
+func TestTsubasaHopLoopOfflineCloseDoesNotStall(t *testing.T) {
+	tcpEchoAddr, stopTCP := startTCPEcho(t)
+	defer stopTCP()
+
+	ctx := testBoxContext()
+	logger := log.NewNOPFactory().NewLogger("tsubasa-hoploop-close")
+	router := &testRouter{}
+	listenIP := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+
+	inRaw, err := tsubasa.NewInbound(ctx, router, logger, "in", option.TsubasaInboundOptions{
+		ListenOptions: option.ListenOptions{Listen: &listenIP, ListenPort: 0},
+		Password:      "hoploop-offline-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewInbound: %v", err)
+	}
+	in := inRaw.(*tsubasa.Inbound)
+	inScope := adapter.NewScope(ctx, logger)
+	if err := in.Start(adapter.StartStateStart, inScope); err != nil {
+		t.Fatalf("inbound Start: %v", err)
+	}
+	udpAddr := in.LocalAddr().(*net.UDPAddr)
+
+	outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "out", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(udpAddr.Port)},
+		Password:      "hoploop-offline-secret",
+		Obfs:          true,
+		Hop:           badoption.Duration(250 * time.Millisecond),
+	})
+	if err != nil {
+		_ = inScope.Close()
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := outRaw.(*tsubasa.Outbound)
+	outScope := adapter.NewScope(ctx, logger)
+	if err := out.Start(adapter.StartStateStart, outScope); err != nil {
+		_ = inScope.Close()
+		t.Fatalf("outbound Start: %v", err)
+	}
+
+	// Establish active session and carry traffic so hopLoop considers it used.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	c, err := out.DialContext(dialCtx, N.NetworkTCP, tcpEchoAddr)
+	cancel()
+	if err != nil {
+		_ = outScope.Close()
+		_ = inScope.Close()
+		t.Fatalf("initial DialContext: %v", err)
+	}
+	if _, err := c.Write([]byte("ping")); err != nil {
+		_ = c.Close()
+		_ = outScope.Close()
+		_ = inScope.Close()
+		t.Fatalf("Write: %v", err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(c, got); err != nil {
+		_ = c.Close()
+		_ = outScope.Close()
+		_ = inScope.Close()
+		t.Fatalf("ReadFull: %v", err)
+	}
+	_ = c.Close()
+
+	// Replace inbound with a silent UDP blackhole and wait past hop + fresh guard (>1.6s)
+	// so hopLoop enters reconnect() against the unreachable peer.
+	_ = inScope.Close()
+	sink, err := net.ListenUDP("udp4", udpAddr)
+	if err == nil {
+		defer sink.Close()
+	}
+	time.Sleep(1800 * time.Millisecond)
+
+	start := time.Now()
+	_ = outScope.Close()
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Outbound.Close() stalled for %v during offline hopLoop reconnect (expected <1.5s)", elapsed)
+	}
+}
+
 func TestTsubasaConcurrentFragmentedUDPWritesRace(t *testing.T) {
 	udpEchoAddr, stopUDP := startUDPEcho(t, "")
 	defer stopUDP()
