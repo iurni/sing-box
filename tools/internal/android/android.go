@@ -1258,6 +1258,27 @@ func OverlayVendorUpdateSources(source string) (string, error) {
 	return updated, nil
 }
 
+func OverlayUpdateSource(source string) (string, error) {
+	const oldBranch = `"fdroid" -> FDROID`
+	const newBranch = `"fdroid" -> GITHUB`
+	if strings.Count(source, oldBranch) != 1 {
+		return "", errors.New("Upstream Android UpdateSource.kt changed; update the build overlay.")
+	}
+	return strings.Replace(source, oldBranch, newBranch, 1), nil
+}
+
+func OverlayUpdateWorker(source string) (string, error) {
+	const oldCheck = `UpdateSource.FDROID -> checkFDroidUpdate(appContext)`
+	const newCheck = `UpdateSource.FDROID -> {
+                    val track = UpdateTrack.fromString(Settings.updateTrack)
+                    GitHubUpdateChecker().use { it.checkUpdate(track, Settings.githubToken) }
+                }`
+	if strings.Count(source, oldCheck) != 1 {
+		return "", errors.New("Upstream Android UpdateWorker.kt changed; update the build overlay.")
+	}
+	return strings.Replace(source, oldCheck, newCheck, 1), nil
+}
+
 func overlayClient(client pinnedClientInfo, version string, versionCode int) error {
 	overlays := []struct {
 		rel string
@@ -1265,7 +1286,9 @@ func overlayClient(client pinnedClientInfo, version string, versionCode int) err
 	}{
 		{"app/build.gradle.kts", OverlayGradle},
 		{"app/src/main/res/xml/shortcuts.xml", OverlayShortcuts},
+		{"app/src/main/java/io/nekohasekai/sfa/update/UpdateSource.kt", OverlayUpdateSource},
 		{"app/src/other/java/io/nekohasekai/sfa/vendor/Vendor.kt", OverlayVendorUpdateSources},
+		{"app/src/github/java/io/nekohasekai/sfa/vendor/UpdateWorker.kt", OverlayUpdateWorker},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HookStatusClient.kt", OverlayHookStatusClient},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HookErrorClient.kt", OverlayHookErrorClient},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HTTPClient.kt", OverlayHTTPClient},

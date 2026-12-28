@@ -142,7 +142,7 @@ icon: material/new-box
 #### keepalive / hop / udp_timeout
 
 - `keepalive`：心跳保活间隔，默认 `15s`。
-- `hop`：多端口/源端口轮换周期（如 `"15m"`），`0` 关闭。
+- `hop`：多端口/源端口轮换周期（如 `"15m"`）。未启用 `look` 时 `0` 关闭；启用 `look`（`quic`/`tls`）时 `0` 默认按 `15m` 轮换，需填负值（如 `"-1s"`）才关闭。
 - `udp_timeout`：UDP 会话空闲超时，默认 `2m`。
 - 标准拨号字段 `connect_timeout` 在 `tsubasa` 出站中默认 `15s`（用于控制会话建立超时）。
 

@@ -111,14 +111,23 @@ func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
 		}
 		return
 	}
+	c.mu.Lock()
+	idx := c.serverIdx
+	c.mu.Unlock()
+	d := c.dialServerContext(ctx, idx, nil)
+	if d.err != nil {
+		if ctx == nil || ctx.Err() == nil {
+			c.cfg.logf("interface update reconnect: %v", d.err)
+		}
+		return
+	}
 	c.hsMu.Lock()
 	defer c.hsMu.Unlock()
 	if c.shut || (ctx != nil && ctx.Err() != nil) {
+		_ = d.tun.Close()
 		return
 	}
-	if err := c.handshake(); err != nil {
-		c.cfg.logf("interface update reconnect: %v", err)
-	}
+	c.install(d)
 }
 
 func (c *Client) fitMTU(l *link.Link, tun wireConn) {

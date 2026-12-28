@@ -15,6 +15,7 @@ import (
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	singbufio "github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/bufio/deadline"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -187,20 +188,31 @@ func (c *mieruBufferedConn) SetDeadline(t time.Time) error {
 	}
 	c.deadlineUnixNano.Store(deadlineToUnixNano(t))
 	c.pendingDeadline = t
-	err := c.Conn.SetDeadline(t)
+	var err error
 	unsupported := false
-	if err == nil {
-		if c.readConn != c.Conn {
-			_ = c.readConn.SetReadDeadline(t)
+	if c.readConn != c.Conn {
+		// Avoid forwarding read deadlines to a NeedAdditionalReadDeadline or
+		// deadline-less underlay; route reads through deadline.NewConn and
+		// write deadlines directly to the underlying connection.
+		_ = c.readConn.SetReadDeadline(t)
+		err = c.Conn.SetWriteDeadline(t)
+		if isUnsupportedDeadlineErr(err) {
+			unsupported = true
+			err = nil
 		}
-		c.appliedDeadline = t
-		c.hasApplied = true
-	} else if isUnsupportedDeadlineErr(err) {
-		if c.readConn != c.Conn {
-			_ = c.readConn.SetReadDeadline(t)
+		if err == nil {
+			c.appliedDeadline = t
+			c.hasApplied = true
 		}
-		unsupported = true
-		err = nil
+	} else {
+		err = c.Conn.SetDeadline(t)
+		if err == nil {
+			c.appliedDeadline = t
+			c.hasApplied = true
+		} else if isUnsupportedDeadlineErr(err) {
+			unsupported = true
+			err = nil
+		}
 	}
 	needClose := expired && (unsupported || c.needDeadline || deadline.NeedAdditionalReadDeadline(c.Conn))
 	c.deadlineMu.Unlock()
@@ -210,6 +222,20 @@ func (c *mieruBufferedConn) SetDeadline(t time.Time) error {
 		// slowOpenConn), close the underlay connection directly so RunEventLoop
 		// does not leak even if Close races with readOneSegment.
 		_ = c.Conn.Close()
+	}
+	return err
+}
+
+func (c *mieruBufferedConn) Close() error {
+	c.dead.Store(true)
+	err := c.Conn.Close()
+	c.deadlineMu.Lock()
+	readConn := c.readConn
+	c.deadlineMu.Unlock()
+	if readConn != c.Conn {
+		// Disarm any pending pipeDeadline timer immediately rather than
+		// waiting up to 60s for drainAfterError's timer to expire.
+		_ = readConn.SetReadDeadline(time.Time{})
 	}
 	return err
 }
@@ -225,6 +251,11 @@ func (c *mieruBufferedConn) Upstream() any {
 // an alternate resolved IP.
 type mieruUDPClientPacketConn struct {
 	net.PacketConn
+	readConn     net.PacketConn
+	needDeadline bool
+	deadlineMu   sync.Mutex
+	reading      bool
+
 	expectedUDP *net.UDPAddr
 	expectedAP  netip.AddrPort
 	actualUDP   *net.UDPAddr
@@ -235,18 +266,34 @@ type mieruUDPClientPacketConn struct {
 func newMieruUDPClientPacketConn(conn net.PacketConn, expected, actual netip.AddrPort) net.PacketConn {
 	expected = netip.AddrPortFrom(expected.Addr().Unmap(), expected.Port())
 	actual = netip.AddrPortFrom(actual.Addr().Unmap(), actual.Port())
+	needDeadline := deadline.NeedAdditionalReadDeadline(conn)
+	readConn := conn
+	if needDeadline {
+		readConn = deadline.NewPacketConn(singbufio.NewPacketConn(conn))
+	}
 	return &mieruUDPClientPacketConn{
-		PacketConn:  conn,
-		expectedUDP: net.UDPAddrFromAddrPort(expected),
-		expectedAP:  expected,
-		actualUDP:   net.UDPAddrFromAddrPort(actual),
-		actualAP:    actual,
-		translate:   expected != actual,
+		PacketConn:   conn,
+		readConn:     readConn,
+		needDeadline: needDeadline,
+		expectedUDP:  net.UDPAddrFromAddrPort(expected),
+		expectedAP:   expected,
+		actualUDP:    net.UDPAddrFromAddrPort(actual),
+		actualAP:     actual,
+		translate:    expected != actual,
 	}
 }
 
 func (c *mieruUDPClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(p)
+	c.deadlineMu.Lock()
+	readConn := c.readConn
+	c.reading = true
+	c.deadlineMu.Unlock()
+
+	n, addr, err := readConn.ReadFrom(p)
+
+	c.deadlineMu.Lock()
+	c.reading = false
+	c.deadlineMu.Unlock()
 	if err != nil {
 		if E.IsTimeout(err) {
 			return n, addr, os.ErrDeadlineExceeded
@@ -282,32 +329,48 @@ func (c *mieruUDPClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error)
 
 func (c *mieruUDPClientPacketConn) SetReadDeadline(t time.Time) error {
 	expired := !t.IsZero() && !t.After(time.Now())
-	err := c.PacketConn.SetReadDeadline(t)
-	unsupported := false
+	c.deadlineMu.Lock()
+	err := c.readConn.SetReadDeadline(t)
+	needClose := false
 	if isUnsupportedDeadlineErr(err) {
-		unsupported = true
+		if !c.reading && c.readConn == c.PacketConn {
+			// Lazily wrap deadline-less UDP detours (e.g., ws/grpc/h2) in
+			// deadline.NewPacketConn so PacketUnderlay's 10s readOneSegment
+			// timeout fires cleanly and sessionCleanTicker runs while idle.
+			c.readConn = deadline.NewPacketConn(singbufio.NewPacketConn(c.PacketConn))
+			c.needDeadline = true
+			_ = c.readConn.SetReadDeadline(t)
+		} else if expired && c.reading {
+			needClose = true
+		}
 		err = nil
 	}
-	if expired && (unsupported || deadline.NeedAdditionalReadDeadline(c.PacketConn)) {
-		// Upstream mieru's PacketUnderlay.Close() only calls SetReadDeadline(time.Now())
-		// to wake RunEventLoop before RunEventLoop defers Close(). For UDP detours
-		// whose SetReadDeadline cannot interrupt ReadFrom (ws/grpc/h2/mieru/trojan),
-		// close the underlying PacketConn directly so RunEventLoop does not leak.
+	c.deadlineMu.Unlock()
+	if needClose {
 		_ = c.PacketConn.Close()
 	}
 	return err
 }
 
 func (c *mieruUDPClientPacketConn) SetDeadline(t time.Time) error {
-	expired := !t.IsZero() && !t.After(time.Now())
-	err := c.PacketConn.SetDeadline(t)
-	unsupported := false
-	if isUnsupportedDeadlineErr(err) {
-		unsupported = true
-		err = nil
+	readErr := c.SetReadDeadline(t)
+	writeErr := c.PacketConn.SetWriteDeadline(t)
+	if isUnsupportedDeadlineErr(writeErr) {
+		writeErr = nil
 	}
-	if expired && (unsupported || deadline.NeedAdditionalReadDeadline(c.PacketConn)) {
-		_ = c.PacketConn.Close()
+	if readErr != nil {
+		return readErr
+	}
+	return writeErr
+}
+
+func (c *mieruUDPClientPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	c.deadlineMu.Lock()
+	readConn := c.readConn
+	c.deadlineMu.Unlock()
+	if readConn != c.PacketConn {
+		_ = readConn.SetReadDeadline(time.Time{})
 	}
 	return err
 }

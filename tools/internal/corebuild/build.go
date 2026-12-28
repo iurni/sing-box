@@ -223,9 +223,9 @@ func Run(cwd string) error {
 	ldflags := fmt.Sprintf("-X github.com/sagernet/sing-box/constant.Version=%s %s -s -w -buildid=", version, sharedFlags)
 	goHost := map[string]string{"GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "1", "GOTOOLCHAIN": "local"}
 
-	// Run Go tool fixture suites (baiductl CLI, sync, pipeline, release).
+	// Run Go tool fixture suites (baiductl CLI, executil, sync, pipeline, release).
 	if _, err := executil.Run(filepath.Join(cwd, "tools"), "go", []string{
-		"test", "-count=1", "./cmd/baiductl", "./internal/sync", "./internal/pipeline", "./internal/release",
+		"test", "-count=1", "./cmd/baiductl", "./internal/executil", "./internal/sync", "./internal/pipeline", "./internal/release",
 	}, map[string]string{"GOTOOLCHAIN": "local"}, true); err != nil {
 		return err
 	}

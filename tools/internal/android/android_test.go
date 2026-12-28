@@ -389,8 +389,32 @@ func TestValidateNativeCore(t *testing.T) {
 	}
 }
 
+func findPinnedClientDir(t *testing.T) string {
+	t.Helper()
+	root := repoRoot(t)
+	for _, dir := range []string{
+		filepath.Join(root, "clients", "android"),
+		filepath.Join(root, "dist", "baidu-android-work", "client"),
+	} {
+		if _, err := os.Stat(filepath.Join(dir, "app", "build.gradle.kts")); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
+
 func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
-	upstreamShortcuts := `<?xml version="1.0" encoding="utf-8"?>
+	pinnedDir := findPinnedClientDir(t)
+	readOrFallback := func(rel, fallback string) string {
+		if pinnedDir != "" {
+			if raw, err := os.ReadFile(filepath.Join(pinnedDir, filepath.FromSlash(rel))); err == nil {
+				return string(raw)
+			}
+		}
+		return fallback
+	}
+
+	upstreamShortcuts := readOrFallback("app/src/main/res/xml/shortcuts.xml", `<?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut android:shortcutId="toggle">
         <intent
@@ -399,10 +423,7 @@ func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
             android:targetPackage="io.nekohasekai.sfa" />
     </shortcut>
 </shortcuts>
-`
-	if rawShortcuts, err := os.ReadFile(filepath.Join(repoRoot(t), "clients", "android", "app", "src", "main", "res", "xml", "shortcuts.xml")); err == nil {
-		upstreamShortcuts = string(rawShortcuts)
-	}
+`)
 	patchedShortcuts, err := OverlayShortcuts(upstreamShortcuts)
 	if err != nil {
 		t.Fatalf("OverlayShortcuts: %v", err)
@@ -417,7 +438,31 @@ func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
 		t.Fatalf("expected drift error on re-applying shortcuts overlay, got %v", err)
 	}
 
-	upstreamVendor := `package io.nekohasekai.sfa.vendor
+	upstreamUpdateSource := readOrFallback("app/src/main/java/io/nekohasekai/sfa/update/UpdateSource.kt", `package io.nekohasekai.sfa.update
+enum class UpdateSource {
+    GITHUB,
+    FDROID,
+    ;
+    companion object {
+        fun fromString(value: String): UpdateSource = when (value.lowercase()) {
+            "fdroid" -> FDROID
+            else -> GITHUB
+        }
+    }
+}
+`)
+	patchedUpdateSource, err := OverlayUpdateSource(upstreamUpdateSource)
+	if err != nil {
+		t.Fatalf("OverlayUpdateSource: %v", err)
+	}
+	if !strings.Contains(patchedUpdateSource, `"fdroid" -> GITHUB`) || strings.Contains(patchedUpdateSource, `"fdroid" -> FDROID`) {
+		t.Fatalf("UpdateSource.kt did not normalize fdroid to GITHUB: %s", patchedUpdateSource)
+	}
+	if _, err := OverlayUpdateSource(patchedUpdateSource); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
+		t.Fatalf("expected drift error on re-applying UpdateSource.kt overlay, got %v", err)
+	}
+
+	upstreamVendor := readOrFallback("app/src/other/java/io/nekohasekai/sfa/vendor/Vendor.kt", `package io.nekohasekai.sfa.vendor
 object Vendor : VendorInterface {
     override val updateSources = listOf(UpdateSource.GITHUB, UpdateSource.FDROID)
 
@@ -431,10 +476,7 @@ object Vendor : VendorInterface {
         }
     }
 }
-`
-	if rawVendor, err := os.ReadFile(filepath.Join(repoRoot(t), "clients", "android", "app", "src", "other", "java", "io", "nekohasekai", "sfa", "vendor", "Vendor.kt")); err == nil {
-		upstreamVendor = string(rawVendor)
-	}
+`)
 	patchedVendor, err := OverlayVendorUpdateSources(upstreamVendor)
 	if err != nil {
 		t.Fatalf("OverlayVendorUpdateSources: %v", err)
@@ -447,6 +489,30 @@ object Vendor : VendorInterface {
 	}
 	if _, err := OverlayVendorUpdateSources(patchedVendor); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
 		t.Fatalf("expected drift error on re-applying Vendor.kt overlay, got %v", err)
+	}
+
+	upstreamWorker := readOrFallback("app/src/github/java/io/nekohasekai/sfa/vendor/UpdateWorker.kt", `package io.nekohasekai.sfa.vendor
+class UpdateWorker {
+    suspend fun doWork() {
+        val updateInfo = when (UpdateSource.fromString(Settings.updateSource)) {
+            UpdateSource.FDROID -> checkFDroidUpdate(appContext)
+            UpdateSource.GITHUB -> {
+                val track = UpdateTrack.fromString(Settings.updateTrack)
+                GitHubUpdateChecker().use { it.checkUpdate(track, Settings.githubToken) }
+            }
+        }
+    }
+}
+`)
+	patchedWorker, err := OverlayUpdateWorker(upstreamWorker)
+	if err != nil {
+		t.Fatalf("OverlayUpdateWorker: %v", err)
+	}
+	if strings.Contains(patchedWorker, "checkFDroidUpdate(") {
+		t.Fatal("UpdateWorker.kt still invokes checkFDroidUpdate")
+	}
+	if _, err := OverlayUpdateWorker(patchedWorker); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
+		t.Fatalf("expected drift error on re-applying UpdateWorker.kt overlay, got %v", err)
 	}
 }
 
@@ -625,9 +691,8 @@ func TestAndroidAgeOverlaysAgainstPinnedClient(t *testing.T) {
 }
 
 func TestOverlayClientHandlesNonDirResFiles(t *testing.T) {
-	root := repoRoot(t)
-	src := filepath.Join(root, "clients", "android")
-	if _, err := os.Stat(filepath.Join(src, "app", "build.gradle.kts")); err != nil {
+	src := findPinnedClientDir(t)
+	if src == "" {
 		t.Skip("Pinned Android client checkout not present")
 	}
 	dst := t.TempDir()

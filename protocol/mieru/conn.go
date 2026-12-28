@@ -216,6 +216,13 @@ type socks5ResponseReader struct {
 	headerErr error
 }
 
+func normalizeHandshakeReadErr(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 	if r.done {
 		return r.headerErr
@@ -227,7 +234,7 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 			r.have += n
 			if r.have < 4 {
 				if err != nil {
-					return err
+					return normalizeHandshakeReadErr(err)
 				}
 				continue
 			}
@@ -249,7 +256,7 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 				return r.headerErr
 			}
 			if err != nil {
-				return err
+				return normalizeHandshakeReadErr(err)
 			}
 		}
 
@@ -259,13 +266,13 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 			r.have += n
 			if r.have < 5 {
 				if err != nil {
-					return err
+					return normalizeHandshakeReadErr(err)
 				}
 				continue
 			}
 			r.need = 5 + int(r.buf[4]) + 2
 			if err != nil {
-				return err
+				return normalizeHandshakeReadErr(err)
 			}
 		}
 
@@ -275,7 +282,7 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 			r.have += n
 			if r.have < r.need {
 				if err != nil {
-					return err
+					return normalizeHandshakeReadErr(err)
 				}
 				continue
 			}

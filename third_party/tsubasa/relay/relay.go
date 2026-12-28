@@ -3030,6 +3030,13 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 // dialFirst is dialHandshake with whichever of the places in to is the first to answer, and
 // says which it was. More than one is for the plain handshake over UDP alone (askports.go).
 func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *link.Link, *net.UDPAddr, error) {
+	return dialFirstCtx(nil, to, cfg, obf)
+}
+
+func dialFirstCtx(ctx context.Context, to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *link.Link, *net.UDPAddr, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, nil, ctx.Err()
+	}
 	addr := to[0]
 	var wc wireConn
 	var from *several
@@ -3056,6 +3063,24 @@ func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var stopCancel func() bool
+	if ctx != nil {
+		if ctx.Err() != nil {
+			if from != nil {
+				_ = from.Close()
+			} else {
+				_ = wc.Close()
+			}
+			return nil, nil, nil, ctx.Err()
+		}
+		stopCancel = context.AfterFunc(ctx, func() {
+			if from != nil {
+				_ = from.Close()
+			} else {
+				_ = wc.Close()
+			}
+		})
+	}
 	if tcp, ok := wc.(interface{ MTU() int }); ok {
 		cfg.mtu = tcp.MTU()
 	}
@@ -3065,14 +3090,7 @@ func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *
 	var rtt time.Duration
 	if from != nil {
 		tun = from
-		if sess, rtt, err = handshakeOver(from, cfg, handshakeRetry); err == nil {
-			asked = from.keep(cfg.paths())
-			tun, addr, asked = asked[0].wireConn, asked[0].to, asked[1:]
-			if !addr.IP.Equal(to[0].IP) {
-				_, cfg.mtu, _ = cfg.wayOut(addr)
-				cfg = cfg.within(cfg.mtu)
-			}
-		}
+		sess, rtt, err = handshakeOver(from, cfg, handshakeRetry)
 	} else if cfg.lookSegments() {
 		// Under TCP headers the look's handshake is a TLS one, in segments.
 		sess, rtt, err = handshakeSegments(wc, cfg, nil, handshakeTimeout)
@@ -3086,9 +3104,25 @@ func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *
 		tun = wrapWire(wc, cfg, obf, false) // adds the obfuscation layer when Config.Obfs is set
 		sess, rtt, err = handshakeOver(tun, cfg, dueAgain(wc, handshakeRetry))
 	}
+	if stopCancel != nil && !stopCancel() {
+		if tun != nil {
+			_ = tun.Close()
+		} else if wc != nil {
+			_ = wc.Close()
+		}
+		return nil, nil, nil, ctx.Err()
+	}
 	if err != nil {
 		tun.Close()
 		return nil, nil, nil, err
+	}
+	if from != nil {
+		asked = from.keep(cfg.paths())
+		tun, addr, asked = asked[0].wireConn, asked[0].to, asked[1:]
+		if !addr.IP.Equal(to[0].IP) {
+			_, cfg.mtu, _ = cfg.wayOut(addr)
+			cfg = cfg.within(cfg.mtu)
+		}
 	}
 	if cfg.overIPv6(addr) {
 		cfg.MaxWire -= ipv6More
@@ -3340,7 +3374,7 @@ func (c *Client) firstSession(ctx context.Context) error {
 		return nil
 	}
 	for backoff := 200 * time.Millisecond; ; {
-		go func(idx int) { got <- c.dialServer(idx, nil) }(c.ActiveServer())
+		go func(idx int) { got <- c.dialServerContext(ctx, idx, nil) }(c.ActiveServer())
 		select {
 		case <-ctx.Done():
 			go drop()
@@ -3383,6 +3417,10 @@ type dialed struct {
 // dialServer makes a handshake with server idx, on the port and transport it is
 // to be reached by. ask, if it is not nil, says how it is asked.
 func (c *Client) dialServer(idx int, ask *ask) dialed {
+	return c.dialServerContext(nil, idx, ask)
+}
+
+func (c *Client) dialServerContext(ctx context.Context, idx int, ask *ask) dialed {
 	server := c.servers[idx]
 	cfg := c.cfg
 	cfg.ask = ask
@@ -3413,7 +3451,7 @@ func (c *Client) dialServer(idx int, ask *ask) dialed {
 	}
 	start := time.Now()
 	var at *net.UDPAddr
-	d.tun, d.link, at, d.err = dialFirst(to, cfg, c.obf)
+	d.tun, d.link, at, d.err = dialFirstCtx(ctx, to, cfg, c.obf)
 	d.took = time.Since(start)
 	if cfg.Look != "" && cfg.Hellos != nil {
 		if d.err == nil {
@@ -3732,7 +3770,7 @@ func (c *Client) answerSilence(ctx context.Context, l *link.Link, next int) {
 	asked := askAll(l, tun)                             // beside the first handshake, that both have their answer at one time
 	got := make(chan dialed, 2)
 	pending := 1
-	go func() { got <- c.dialServer(idx, again) }()
+	go func() { got <- c.dialServerContext(ctx, idx, again) }()
 	var another <-chan time.Time
 	if next >= 0 {
 		another = time.After(alone)
@@ -3740,8 +3778,11 @@ func (c *Client) answerSilence(ctx context.Context, l *link.Link, next int) {
 	var mine, theirs *dialed
 	var grace <-chan time.Time
 	var take *dialed
+waitLoop:
 	for take == nil && (pending > 0 || another != nil) {
 		select {
+		case <-ctx.Done():
+			break waitLoop
 		case d := <-got:
 			pending--
 			if d.idx == idx {
@@ -3752,7 +3793,7 @@ func (c *Client) answerSilence(ctx context.Context, l *link.Link, next int) {
 		case <-another:
 			another = nil
 			pending++
-			go func() { got <- c.dialServer(next, nil) }()
+			go func() { got <- c.dialServerContext(ctx, next, nil) }()
 			continue
 		case <-grace:
 			take = theirs
@@ -3789,6 +3830,10 @@ func (c *Client) answerSilence(ctx context.Context, l *link.Link, next int) {
 			}
 		}
 		return // nothing answered: the session stays, and is asked again
+	}
+	if c.shut || ctx.Err() != nil {
+		take.tun.Close()
+		return
 	}
 	if c.answeredAgain(l, tun, asked) {
 		take.tun.Close()

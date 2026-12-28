@@ -230,6 +230,21 @@ func TestHTTPClientAgeDecryption(t *testing.T) {
 	if err := ValidateAgeSecretKey(bomKey); err != nil {
 		t.Fatalf("ValidateAgeSecretKey with UTF-8 BOM failed: %v", err)
 	}
+	// Single-line UI inputs collapse newlines of `age-keygen` output into spaces.
+	collapsedPaste := "# created: 2026-12-28T00:00:00Z # public key: " + identity.Recipient().String() + " " + identity.String()
+	if err := ValidateAgeSecretKey(collapsedPaste); err != nil {
+		t.Fatalf("ValidateAgeSecretKey with collapsed single-line paste failed: %v", err)
+	}
+	if decrypted, err := DecryptAge(encrypted, collapsedPaste); err != nil || string(decrypted) != plaintext {
+		t.Fatalf("DecryptAge with collapsed single-line paste failed: got %q, %v", decrypted, err)
+	}
+	if err := ValidateAgeSecretKey("# created: 2026-12-28T00:00:00Z # public key: " + identity.Recipient().String()); err == nil || !strings.Contains(err.Error(), "empty Age secret key") {
+		t.Fatalf("expected empty Age secret key error for comment-only paste, got: %v", err)
+	}
+	// Multi-line files still ignore commented-out keys.
+	if err := ValidateAgeSecretKey("# " + identity.String() + "\n# another comment\n"); err == nil || !strings.Contains(err.Error(), "empty Age secret key") {
+		t.Fatalf("expected empty Age secret key error for multi-line commented-out key, got: %v", err)
+	}
 	leakedNeedle := "SENSITIVE-SECRET-PAYLOAD-12345"
 	if err := ValidateAgeSecretKey("XAGE-SECRET-KEY-" + leakedNeedle); err == nil {
 		t.Fatal("expected invalid key error")

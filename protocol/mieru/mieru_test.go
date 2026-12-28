@@ -2495,8 +2495,9 @@ func TestMieruUDPClientPacketConnUnsupportedDeadlineAndTeardown(t *testing.T) {
 				time.Sleep(15 * time.Millisecond)
 			}
 
-			// Expired deadline (used by PacketUnderlay.Close) must wake RunEventLoop
-			// by closing underlying PacketConn when unsupported or NeedAdditionalReadDeadline.
+			// Expired deadline (used by PacketUnderlay.Close) must unblock ReadFrom
+			// via deadline.NewPacketConn without prematurely closing underlying
+			// PacketConn (so PacketUnderlay.Close can still transmit CLOSE frames).
 			if tc.useSetDeadline {
 				if err := wrapped.SetDeadline(time.Now()); err != nil {
 					t.Fatalf("expired SetDeadline: %v", err)
@@ -2507,18 +2508,24 @@ func TestMieruUDPClientPacketConnUnsupportedDeadlineAndTeardown(t *testing.T) {
 				}
 			}
 
-			if got := inner.closed.Load(); got != tc.wantClosed {
-				t.Fatalf("inner.closed = %v, want %v", got, tc.wantClosed)
+			if inner.closed.Load() {
+				t.Fatal("expired deadline must not prematurely close underlying PacketConn before Close()")
 			}
 			if tc.wantClosed {
 				select {
 				case rErr := <-readDone:
-					if rErr == nil {
-						t.Fatal("expected error from unblocked ReadFrom")
+					if !mierustderror.IsTimeout(rErr) {
+						t.Fatalf("unblocked ReadFrom err = %v, want timeout", rErr)
 					}
 				case <-time.After(time.Second):
 					t.Fatal("ReadFrom did not unblock on expired deadline")
 				}
+			}
+			if err := wrapped.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if !inner.closed.Load() {
+				t.Fatal("Close() did not close underlying PacketConn")
 			}
 		})
 	}
@@ -2816,4 +2823,170 @@ func TestMieruAuditRegressions(t *testing.T) {
 			t.Fatal("expected DialContext UDP to reject invalid destination")
 		}
 	})
+
+	t.Run("udp_need_additional_read_deadline_isolated_from_underlay", func(t *testing.T) {
+		underlay := newBlockingTestPacketConn(true, nil)
+		ap := netip.MustParseAddrPort("127.0.0.1:9000")
+		wrapped := newMieruUDPClientPacketConn(underlay, ap, ap)
+		defer wrapped.Close()
+
+		if err := wrapped.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		start := time.Now()
+		_, _, err := wrapped.ReadFrom(make([]byte, 64))
+		if !mierustderror.IsTimeout(err) {
+			t.Fatalf("ReadFrom err = %v, want timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("timeout took too long: %v", elapsed)
+		}
+		if underlay.readDeadlineCalls.Load() != 0 {
+			t.Fatalf("underlying PacketConn.SetReadDeadline called %d times, want 0", underlay.readDeadlineCalls.Load())
+		}
+		if underlay.closed.Load() {
+			t.Fatal("underlying PacketConn must stay open after read timeout")
+		}
+	})
+
+	t.Run("udp_deadline_less_detour_fires_future_timeout", func(t *testing.T) {
+		underlay := newBlockingTestPacketConn(false, os.ErrInvalid)
+		ap := netip.MustParseAddrPort("127.0.0.1:9000")
+		wrapped := newMieruUDPClientPacketConn(underlay, ap, ap)
+		defer wrapped.Close()
+
+		if err := wrapped.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		start := time.Now()
+		_, _, err := wrapped.ReadFrom(make([]byte, 64))
+		if !mierustderror.IsTimeout(err) {
+			t.Fatalf("ReadFrom err = %v, want timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("timeout took too long: %v", elapsed)
+		}
+		if err := wrapped.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("socks5_response_reader_early_eof_returns_unexpected_eof", func(t *testing.T) {
+		cases := []struct {
+			name string
+			data []byte
+		}{
+			{"empty", nil},
+			{"short_header", []byte{0x05, 0x00, 0x00}},
+			{"ipv4_header_only", []byte{0x05, 0x00, 0x00, 0x01}},
+			{"fqdn_no_len", []byte{0x05, 0x00, 0x00, 0x03}},
+			{"fqdn_len_only", []byte{0x05, 0x00, 0x00, 0x03, 0x04}},
+			{"ipv4_truncated", []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1}},
+		}
+		for _, tc := range cases {
+			var r socks5ResponseReader
+			err := r.readFrom(bytes.NewReader(tc.data))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("%s: readFrom err = %v, want io.ErrUnexpectedEOF", tc.name, err)
+			}
+		}
+		// Full reply with piggybacked io.EOF on the final Read must still succeed.
+		var rOK socks5ResponseReader
+		fullReply := []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+		if err := rOK.readFrom(&eofWithDataReader{data: fullReply}); err != nil {
+			t.Fatalf("full reply with piggybacked EOF failed: %v", err)
+		}
+	})
+
+	t.Run("buffered_conn_close_disarms_deadline_conn", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		detourConn := &unsupportedDeadlineConn{Conn: c1, deadlineErr: os.ErrInvalid}
+		buffered := newMieruBufferedConn(detourConn)
+		if err := buffered.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		// Trigger lazy deadline.NewConn creation via a non-blocking write+read.
+		go func() { _, _ = c2.Write([]byte{1}) }()
+		buf1 := make([]byte, 1)
+		if _, err := buffered.Read(buf1); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if err := buffered.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+type eofWithDataReader struct {
+	data []byte
+}
+
+func (r *eofWithDataReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+type blockingTestPacketConn struct {
+	needAdditional    bool
+	readDeadlineErr   error
+	readDeadlineCalls atomic.Int32
+	closed            atomic.Bool
+	closeCh           chan struct{}
+	closeOnce         sync.Once
+}
+
+func newBlockingTestPacketConn(needAdditional bool, readDeadlineErr error) *blockingTestPacketConn {
+	return &blockingTestPacketConn{
+		needAdditional:  needAdditional,
+		readDeadlineErr: readDeadlineErr,
+		closeCh:         make(chan struct{}),
+	}
+}
+
+func (c *blockingTestPacketConn) NeedAdditionalReadDeadline() bool {
+	return c.needAdditional
+}
+
+func (c *blockingTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closeCh
+	return 0, nil, net.ErrClosed
+}
+
+func (c *blockingTestPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return len(p), nil
+}
+
+func (c *blockingTestPacketConn) Close() error {
+	c.closed.Store(true)
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *blockingTestPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
+
+func (c *blockingTestPacketConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+
+func (c *blockingTestPacketConn) SetReadDeadline(time.Time) error {
+	c.readDeadlineCalls.Add(1)
+	return c.readDeadlineErr
+}
+
+func (c *blockingTestPacketConn) SetWriteDeadline(time.Time) error {
+	return nil
 }

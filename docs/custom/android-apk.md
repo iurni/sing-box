@@ -9,16 +9,19 @@ built from the same custom core commit as the release, including `type: "baidu"`
 The application ID is `io.github.iurni.singbox.baidu` (including launcher
 shortcuts). It can coexist with the official `io.nekohasekai.sfa` application
 and has separate profiles and settings. Its updater exposes only the fork's
-GitHub Releases source (`iurni/sing-box`), chooses the arm64-v8a APK, and
-compares the version code recorded in the release notes. It never downloads an
-official SagerNet or F-Droid APK as an update to the custom application. Older
-fork APKs require the removed `SFA-version-metadata.json` asset and must be
-updated once by manually installing a newer APK signed with the same fork key.
+GitHub Releases source (`iurni/sing-box`), normalizes any previously saved
+F-Droid preference to GitHub in both UI and background `UpdateWorker` checks,
+chooses the arm64-v8a APK, and compares the version code recorded in the release
+notes. It never downloads an official SagerNet or F-Droid APK as an update to
+the custom application. Older fork APKs require the removed
+`SFA-version-metadata.json` asset and must be updated once by manually
+installing a newer APK signed with the same fork key.
 
 Import a complete sing-box JSON profile, or paste it into the local profile
 editor. Import and editor validation use the bundled custom `Libbox.checkConfig`;
-the modern editor obtains its schema from that same core, so the `baidu` outbound
-is recognized without an additional node form or client schema patch.
+the modern editor obtains its schema from that same core, so the custom `baidu`,
+`mieru`, and `tsubasa` protocol configurations are recognized without an
+additional node form or client schema patch.
 
 An active official SFA Xposed module can reject the fork's separate application
 ID during the optional hook status query. On the affected Xiaomi 15, the startup

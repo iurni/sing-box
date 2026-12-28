@@ -371,7 +371,11 @@ func (x *Mesh) goOn(h *Held, socks []net.Conn) {
 		} else {
 			x.talks[c.Node] = t
 		}
-		x.server.rejoin(c, open, socks, func(str *rstream.Stream) someDatagrams { return &datagrams{s: str, n: byte(mrand.IntN(256))} }, // no piece of it is taken for one of a datagram before
+		x.server.rejoin(c, open, socks, func(str *rstream.Stream) someDatagrams {
+			d := &datagrams{s: str}
+			d.n.Store(uint32(mrand.IntN(256)))
+			return d
+		}, // no piece of it is taken for one of a datagram before
 			func(str *rstream.Stream) { x.asked(c.Node, str) })
 	}
 	x.index()

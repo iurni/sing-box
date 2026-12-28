@@ -83,13 +83,14 @@ func (w oneWire) more(init *crypto.Initiator) error { return say(w, init, init.P
 
 // several is the flows that a handshake goes out on, as one wire.
 type several struct {
-	to    []*net.UDPAddr
-	on    []wireConn
-	hosts []outlet // each of the addresses in to, by all the flows there are to it
-	won   *oneHost // the one that has made the session
-	heard chan heard
-	quiet chan struct{} // closed when nobody listens to them any more
-	ears  sync.WaitGroup
+	to        []*net.UDPAddr
+	on        []wireConn
+	hosts     []outlet // each of the addresses in to, by all the flows there are to it
+	won       *oneHost // the one that has made the session
+	heard     chan heard
+	quiet     chan struct{} // closed when nobody listens to them any more
+	quietOnce sync.Once
+	ears      sync.WaitGroup
 
 	said bool
 	by   []int // how much was heard on each
@@ -186,6 +187,8 @@ func (f *several) Read(b []byte) (int, error) {
 	defer t.Stop()
 	for {
 		select {
+		case <-f.quiet:
+			return 0, net.ErrClosed
 		case <-f.moved:
 			t.Reset(time.Until(*f.until.Load()))
 		case h := <-f.heard:
@@ -216,7 +219,7 @@ func (f *several) SetReadDeadline(t time.Time) error {
 }
 
 func (f *several) Close() error {
-	close(f.quiet)
+	f.quietOnce.Do(func() { close(f.quiet) })
 	for _, c := range f.on {
 		_ = c.Close()
 	}
@@ -232,7 +235,7 @@ type askedFlow struct {
 // keep closes all but the best n of those to the host that has made the session, and gives
 // them, the best first.
 func (f *several) keep(n int) (kept []askedFlow) {
-	close(f.quiet)
+	f.quietOnce.Do(func() { close(f.quiet) })
 	best := f.won.best()
 	best = best[:min(max(n, 1), len(best))]
 	for i, c := range f.on {

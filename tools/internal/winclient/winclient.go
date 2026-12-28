@@ -224,6 +224,7 @@ func PlanWindowsPatches(root, version string) (*PatchPlan, error) {
 	migration := c("build/installer-data.ps1")
 	replace(installer, `Software\SagerNet\sing-box`, `Software\iurni\sing-box-baidu`)
 	replace(installer, `Software\Classes\*\shell\Taildrop`, `Software\Classes\*\shell\TaildropBaidu`)
+	replace(installer, `WriteRegStr HKLM "${TAILDROP_VERB_REGISTRY_KEY}" "" "$(taildropVerb)"`, `WriteRegStr HKLM "${TAILDROP_VERB_REGISTRY_KEY}" "" "$(taildropVerb) (Baidu)"`)
 	replaceN(installer, `$APPDATA\sing-box-daemon`, `$APPDATA\sing-box-baidu-daemon`, 3)
 	replaceN(installer, `$APPDATA\sing-box"`, `$APPDATA\sing-box-baidu"`, 4)
 	replace(installer, `$APPDATA\sing-box-installer\`, `$APPDATA\sing-box-baidu-installer\`)

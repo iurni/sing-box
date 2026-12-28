@@ -1396,6 +1396,135 @@ func TestTsubasaIPv6AndMultiWorker(t *testing.T) {
 	})
 }
 
+func TestTsubasaOfflineInterfaceUpdateCloseDoesNotStall(t *testing.T) {
+	tcpEchoAddr, stopTCP := startTCPEcho(t)
+	defer stopTCP()
+
+	ctx := testBoxContext()
+	logger := log.NewNOPFactory().NewLogger("tsubasa-offline-close")
+	router := &testRouter{}
+	listenIP := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+
+	inRaw, err := tsubasa.NewInbound(ctx, router, logger, "in", option.TsubasaInboundOptions{
+		ListenOptions: option.ListenOptions{Listen: &listenIP, ListenPort: 0},
+		Password:      "offline-iface-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewInbound: %v", err)
+	}
+	in := inRaw.(*tsubasa.Inbound)
+	inScope := adapter.NewScope(ctx, logger)
+	if err := in.Start(adapter.StartStateStart, inScope); err != nil {
+		t.Fatalf("inbound Start: %v", err)
+	}
+	udpAddr := in.LocalAddr().(*net.UDPAddr)
+
+	outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "out", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(udpAddr.Port)},
+		Password:      "offline-iface-secret",
+		Obfs:          true,
+	})
+	if err != nil {
+		_ = inScope.Close()
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := outRaw.(*tsubasa.Outbound)
+	outScope := adapter.NewScope(ctx, logger)
+	if err := out.Start(adapter.StartStateStart, outScope); err != nil {
+		_ = inScope.Close()
+		t.Fatalf("outbound Start: %v", err)
+	}
+
+	// Establish active session first.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	c, err := out.DialContext(dialCtx, N.NetworkTCP, tcpEchoAddr)
+	cancel()
+	if err != nil {
+		_ = outScope.Close()
+		_ = inScope.Close()
+		t.Fatalf("initial DialContext: %v", err)
+	}
+	_ = c.Close()
+
+	// Shut down server so InterfaceUpdated enters an unanswerable handshake.
+	_ = inScope.Close()
+	// Hold the port silently without replying so UDP packets are dropped instead of ICMP unreachable.
+	sink, err := net.ListenUDP("udp4", udpAddr)
+	if err == nil {
+		defer sink.Close()
+	}
+
+	out.InterfaceUpdated(context.Background())
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	_ = outScope.Close()
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Outbound.Close() stalled for %v during offline InterfaceUpdated (expected <1.5s)", elapsed)
+	}
+}
+
+func TestTsubasaConcurrentFragmentedUDPWritesRace(t *testing.T) {
+	udpEchoAddr, stopUDP := startUDPEcho(t, "")
+	defer stopUDP()
+
+	ctx := testBoxContext()
+	logger := log.NewNOPFactory().NewLogger("tsubasa-frag-udp")
+	router := &testRouter{}
+	listenIP := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+
+	inRaw, err := tsubasa.NewInbound(ctx, router, logger, "in", option.TsubasaInboundOptions{
+		ListenOptions: option.ListenOptions{Listen: &listenIP, ListenPort: 0},
+		Password:      "frag-udp-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewInbound: %v", err)
+	}
+	in := inRaw.(*tsubasa.Inbound)
+	inScope := adapter.NewScope(ctx, logger)
+	if err := in.Start(adapter.StartStateStart, inScope); err != nil {
+		t.Fatalf("inbound Start: %v", err)
+	}
+	defer inScope.Close()
+
+	udpAddr := in.LocalAddr().(*net.UDPAddr)
+	outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "out", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(udpAddr.Port)},
+		Password:      "frag-udp-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := outRaw.(*tsubasa.Outbound)
+	outScope := adapter.NewScope(ctx, logger)
+	if err := out.Start(adapter.StartStateStart, outScope); err != nil {
+		t.Fatalf("outbound Start: %v", err)
+	}
+	defer outScope.Close()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pc, err := out.ListenPacket(dialCtx, udpEchoAddr)
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+
+	// Send >MTU (3000-byte) fragmented datagrams concurrently to the same target.
+	payload := bytes.Repeat([]byte("A"), 3000)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 8 {
+				_, _ = pc.WriteTo(payload, udpEchoAddr.UDPAddr())
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	rstream "github.com/sagernet/sing-box/third_party/tsubasa/internal/stream"
@@ -18,7 +19,7 @@ import (
 // own and how many there are.
 type datagrams struct {
 	s datagramStream
-	n byte // the number of the last that Write has cut
+	n atomic.Uint32 // the number of the last that Write has cut
 
 	// Read's: the datagram whose pieces are coming. One that lacks a piece when the next
 	// begins is lost.
@@ -56,12 +57,15 @@ func (d *datagrams) SendDatagrams(ps [][]byte) error {
 		case size <= 0 || len(p) > 255*size:
 			continue // lost: there is no session, or it is longer than any
 		}
-		if d.n++; d.n == 0 {
-			d.n = 1
+		var id byte
+		for {
+			if id = byte(d.n.Add(1)); id != 0 {
+				break
+			}
 		}
 		count := (len(p) + size - 1) / size
 		for i := range count {
-			o.add(p[i*size:min((i+1)*size, len(p))], d.n, byte(i), byte(count))
+			o.add(p[i*size:min((i+1)*size, len(p))], id, byte(i), byte(count))
 		}
 	}
 	err := d.s.SendDatagrams(o.each)

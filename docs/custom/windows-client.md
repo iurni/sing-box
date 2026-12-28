@@ -3,7 +3,8 @@
 The EXE asset named `SFW-<version>-x64.exe` is the upstream Electron SFW installer,
 built from the `clients/desktop` commit pinned by the current stable sing-box
 release. Its `sing-box-daemon.exe` is compiled from this repository, including the
-custom `baidu` outbound. This differs from the command-line `sing-box.exe` ZIP.
+custom `baidu`, `mieru`, and `tsubasa` protocols and remote profile `age`
+decryption. This differs from the command-line `sing-box.exe` ZIP.
 
 The fork uses the product name **sing-box Baidu**, application ID
 `io.github.iurni.sfw.baidu`, a separate installation registry key, separate
@@ -57,20 +58,21 @@ go -C tools run ./cmd/baiductl windows verify
 
 Preparation refuses mismatched client commits or changed upstream patch anchors.
 Build and verification also refuse tracked root/client changes outside the
-declared identity/version overlay. The pinned dashboard generator rewrites the
+declared identity/version/Age overlay. The pinned dashboard generator rewrites the
 tracked `src/components/iconPaths.ts`; the build records that command and output
-digest before packaging, then requires packaging to reproduce it. Other dashboard
-changes, vendor changes, and a changed icon digest fail validation. Ignored
-generated output, untracked dashboard build/cache output, and local signing
-settings remain permitted. The read-only theme vendor is checked separately and
-must retain its pinned commit and pristine tracked/untracked contents.
-The parent dashboard dirty marker is excluded only after validating its HEAD and
-index gitlinks and checking the nested sources directly.
-The official package command builds the daemon locally, includes the upstream
-drivers and Cronet library, builds the Rust sharing module, and runs its signing
-and Electron integrity hooks. Verification checks PE AMD64 architecture, the
-Baidu constructor in the packaged daemon, identical daemon content before and
-after signing, the pinned signature on every component, and the installer product.
+digest before packaging, then requires packaging to reproduce it. Other undeclared
+dashboard changes, vendor changes, and a changed icon digest fail validation.
+Ignored generated output, untracked dashboard build/cache output, and local
+signing settings remain permitted. The read-only theme vendor is checked
+separately and must retain its pinned commit and pristine tracked/untracked
+contents. The parent dashboard dirty marker is excluded only after validating its
+HEAD and index gitlinks and checking the nested sources directly. The official
+package command builds the daemon locally, includes the upstream drivers and
+Cronet library, builds the Rust sharing module, and runs its signing and Electron
+integrity hooks. Verification checks PE AMD64 architecture, the custom `baidu`,
+`mieru`, and `tsubasa` constructors in the packaged daemon, identical daemon
+content before and after signing, the pinned signature on every component, the
+installer product and version metadata, and the NSIS executable structure.
 It also executes the packaged daemon's version command and runs the unmodified
 daemon certificate verifier against the signed GUI, daemon, native module, and
 installer. That check validates the GUI/daemon installation layout and NSIS

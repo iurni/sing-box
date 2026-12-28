@@ -80,6 +80,7 @@ func TestPinnedSFWPreparation(t *testing.T) {
 	mustContain("clients/desktop/src/main/index.ts", `argument.startsWith("sing-box-baidu://")`)
 	mustContain("clients/desktop/src/main/installationLayout.ts", `SOFTWARE\iurni\sing-box-baidu`)
 	mustContain("clients/desktop/build/installer.nsh", `Software\iurni\sing-box-baidu`)
+	mustContain("clients/desktop/build/installer.nsh", `"$(taildropVerb) (Baidu)"`)
 	mustNotContain("clients/desktop/build/installer.nsh", `$APPDATA\sing-box"`)
 
 	var pkg struct {

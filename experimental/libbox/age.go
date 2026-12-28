@@ -44,23 +44,55 @@ func IsAgeEncrypted(content []byte) bool {
 	return isArmoredAge(content) || isBinaryAge(content)
 }
 
+func isAgeSecretKeyToken(upper string) bool {
+	return strings.HasPrefix(upper, "AGE-SECRET-KEY-1") || strings.HasPrefix(upper, "AGE-SECRET-KEY-PQ-1")
+}
+
 func parseAgeIdentities(secretKey string) ([]age.Identity, error) {
 	normalized := strings.ReplaceAll(trimUTF8BOMString(secretKey), "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
 	var cleaned strings.Builder
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(trimUTF8BOMString(line))
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	if !strings.Contains(normalized, "\n") {
+		// Single-line UI inputs (Windows SecretInput / Android singleLine TextField)
+		// collapse newlines to spaces when users paste full `age-keygen` output
+		// (`# created: ... # public key: age1... AGE-SECRET-KEY-1...`).
+		trimmed := strings.TrimSpace(normalized)
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "#") {
+				for _, field := range strings.Fields(trimmed) {
+					upper := strings.ToUpper(trimUTF8BOMString(field))
+					if isAgeSecretKeyToken(upper) {
+						cleaned.WriteString(upper)
+						cleaned.WriteByte('\n')
+					}
+				}
+			} else {
+				for _, field := range strings.Fields(trimmed) {
+					upper := strings.ToUpper(trimUTF8BOMString(field))
+					if !isAgeSecretKeyToken(upper) {
+						// Never echo raw key lines in errors because filippo.io/age's
+						// ParseIdentities quotes unknown identity lines verbatim.
+						return nil, E.New("invalid Age secret key: expected AGE-SECRET-KEY-1... or AGE-SECRET-KEY-PQ-1...")
+					}
+					cleaned.WriteString(upper)
+					cleaned.WriteByte('\n')
+				}
+			}
 		}
-		upper := strings.ToUpper(trimmed)
-		if !strings.HasPrefix(upper, "AGE-SECRET-KEY-1") && !strings.HasPrefix(upper, "AGE-SECRET-KEY-PQ-1") {
-			// Never echo raw key lines in errors because filippo.io/age's
-			// ParseIdentities quotes unknown identity lines verbatim.
-			return nil, E.New("invalid Age secret key: expected AGE-SECRET-KEY-1... or AGE-SECRET-KEY-PQ-1...")
+	} else {
+		for _, line := range strings.Split(normalized, "\n") {
+			trimmed := strings.TrimSpace(trimUTF8BOMString(line))
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			upper := strings.ToUpper(trimmed)
+			if !isAgeSecretKeyToken(upper) {
+				// Never echo raw key lines in errors because filippo.io/age's
+				// ParseIdentities quotes unknown identity lines verbatim.
+				return nil, E.New("invalid Age secret key: expected AGE-SECRET-KEY-1... or AGE-SECRET-KEY-PQ-1...")
+			}
+			cleaned.WriteString(upper)
+			cleaned.WriteByte('\n')
 		}
-		cleaned.WriteString(upper)
-		cleaned.WriteByte('\n')
 	}
 	if cleaned.Len() == 0 {
 		return nil, E.New("empty Age secret key")
