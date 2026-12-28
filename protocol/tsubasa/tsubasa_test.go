@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/socks"
 	"github.com/sagernet/sing-box/protocol/tsubasa"
+	"github.com/sagernet/sing-box/protocol/vless"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -39,11 +40,13 @@ func testBoxContext() context.Context {
 	direct.RegisterInbound(inReg)
 	socks.RegisterInbound(inReg)
 	tsubasa.RegisterInbound(inReg)
+	vless.RegisterInbound(inReg)
 
 	outReg := outbound.NewRegistry()
 	direct.RegisterOutbound(outReg)
 	socks.RegisterOutbound(outReg)
 	tsubasa.RegisterOutbound(outReg)
+	vless.RegisterOutbound(outReg)
 
 	dnsReg := dns.NewTransportRegistry()
 	hosts.RegisterTransport(dnsReg)
@@ -997,16 +1000,153 @@ func TestTsubasaInterfaceUpdateAndIdleClose(t *testing.T) {
 	out.InterfaceUpdated(context.Background())
 	echo("after-update")
 
-	// 3. SetKeepIdleConnections(true) preserves the idle session.
+	// 3. Explicit CloseIdleConnections() tears down an idle session even with keepIdle=true, and next dial lazily reconnects.
 	out.SetKeepIdleConnections(true)
 	out.CloseIdleConnections()
-	echo("after-keep-idle")
+	echo("after-explicit-close-idle")
 
-	// 4. CloseIdleConnections() racing with InterfaceUpdated() must tear down cleanly, and next dial lazily reconnects.
+	// 4. SetKeepIdleConnections(false) racing with InterfaceUpdated() and CloseIdleConnections() tears down cleanly, and next dial lazily reconnects.
 	out.SetKeepIdleConnections(false)
 	out.InterfaceUpdated(context.Background())
 	out.CloseIdleConnections()
 	echo("after-close-idle-reconnect")
+}
+
+func TestTsubasaVLESSWebSocketDetourAndHop(t *testing.T) {
+	tcpEchoAddr, stopTCP := startTCPEcho(t)
+	defer stopTCP()
+	udpEchoAddr, stopUDP := startUDPEcho(t, "vws:")
+	defer stopUDP()
+
+	udpProbe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPort := udpProbe.LocalAddr().(*net.UDPAddr).Port
+	_ = udpProbe.Close()
+
+	tcpProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlessPort := tcpProbe.Addr().(*net.TCPAddr).Port
+	_ = tcpProbe.Close()
+
+	const testUUID = "7de1f314-26d4-4c58-902a-2199ea807170"
+	boxJSON := `{
+		"log": { "level": "error" },
+		"inbounds": [
+			{
+				"type": "tsubasa",
+				"tag": "tsubasa-in",
+				"listen": "127.0.0.1",
+				"listen_port": ` + itoa(serverPort) + `,
+				"password": "vless-ws-detour-password"
+			},
+			{
+				"type": "vless",
+				"tag": "vless-in",
+				"listen": "127.0.0.1",
+				"listen_port": ` + itoa(vlessPort) + `,
+				"users": [{ "uuid": "` + testUUID + `" }],
+				"transport": { "type": "ws", "path": "/tsubasa-ws" }
+			}
+		],
+		"outbounds": [
+			{
+				"type": "tsubasa",
+				"tag": "tsubasa-out",
+				"server": "127.0.0.1",
+				"server_port": ` + itoa(serverPort) + `,
+				"password": "vless-ws-detour-password",
+				"obfs": true,
+				"hop": "800ms",
+				"detour": "vless-ws"
+			},
+			{
+				"type": "vless",
+				"tag": "vless-ws",
+				"server": "127.0.0.1",
+				"server_port": ` + itoa(vlessPort) + `,
+				"uuid": "` + testUUID + `",
+				"transport": { "type": "ws", "path": "/tsubasa-ws" }
+			},
+			{ "type": "direct", "tag": "direct" }
+		],
+		"route": {
+			"rules": [
+				{ "inbound": ["tsubasa-in", "vless-in"], "outbound": "direct" }
+			],
+			"final": "tsubasa-out"
+		}
+	}`
+
+	ctx := testBoxContext()
+	var opts option.Options
+	if err := json.UnmarshalContext(ctx, []byte(boxJSON), &opts); err != nil {
+		t.Fatalf("unmarshal boxJSON: %v", err)
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("box.New: %v", err)
+	}
+	if err := instance.Start(); err != nil {
+		_ = instance.Close()
+		t.Fatalf("box.Start: %v", err)
+	}
+	defer instance.Close()
+
+	out, loaded := instance.Outbound().Outbound("tsubasa-out")
+	if !loaded {
+		t.Fatal("tsubasa-out not found")
+	}
+
+	echoTCP := func(msg string) {
+		t.Helper()
+		dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c, err := out.DialContext(dialCtx, N.NetworkTCP, tcpEchoAddr)
+		if err != nil {
+			t.Fatalf("DialContext TCP(%q): %v", msg, err)
+		}
+		defer c.Close()
+		if _, err := c.Write([]byte(msg)); err != nil {
+			t.Fatalf("Write(%q): %v", msg, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("ReadFull(%q): %v", msg, err)
+		}
+		if string(got) != msg {
+			t.Fatalf("TCP echo = %q, want %q", string(got), msg)
+		}
+	}
+
+	echoTCP("before-hop-over-vless-ws")
+	// Wait past hop interval so hopLoop re-handshakes and runs drainOld over VLESS+WS.
+	time.Sleep(1200 * time.Millisecond)
+	echoTCP("after-hop-over-vless-ws")
+
+	// Also verify UDP echo over tsubasa -> vless+ws.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pc, err := out.ListenPacket(dialCtx, udpEchoAddr)
+	if err != nil {
+		t.Fatalf("ListenPacket over vless+ws: %v", err)
+	}
+	defer pc.Close()
+	if _, err := pc.WriteTo([]byte("hello-vws"), udpEchoAddr.UDPAddr()); err != nil {
+		t.Fatalf("WriteTo over vless+ws: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	ubuf := make([]byte, 2048)
+	n, _, err := pc.ReadFrom(ubuf)
+	if err != nil {
+		t.Fatalf("ReadFrom over vless+ws: %v", err)
+	}
+	if string(ubuf[:n]) != "vws:hello-vws" {
+		t.Fatalf("UDP echo = %q, want %q", string(ubuf[:n]), "vws:hello-vws")
+	}
 }
 
 func TestTsubasaInboundMultiUserParallel(t *testing.T) {

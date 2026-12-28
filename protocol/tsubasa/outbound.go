@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -19,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/third_party/tsubasa/relay"
+	"github.com/sagernet/sing/common/bufio/deadline"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -36,10 +36,33 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register(registry, C.TypeTsubasa, NewOutbound)
 }
 
+type clientInstance struct {
+	client  *relay.Client
+	ctx     context.Context
+	cancel  context.CancelFunc
+	app     *nopPacketIO
+	streams int
+}
+
+func (inst *clientInstance) close() {
+	if inst.cancel != nil {
+		inst.cancel()
+	}
+	if inst.app != nil {
+		_ = inst.app.Close()
+	}
+	if inst.client != nil {
+		inst.client.Wait()
+	}
+}
+
 type clientStart struct {
-	done   chan struct{}
-	client *relay.Client
-	err    error
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	finished bool
+	inst     *clientInstance
+	err      error
 }
 
 type Outbound struct {
@@ -62,16 +85,11 @@ type Outbound struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 
-	keepIdle        atomic.Bool
-	openPacketConns atomic.Int32
-
 	mu           sync.Mutex
 	closed       bool
+	closeIdle    bool
 	starting     *clientStart
-	client       *relay.Client
-	clientCtx    context.Context
-	clientCancel context.CancelFunc
-	app          *nopPacketIO
+	active       *clientInstance
 	ifaceRunning bool
 	ifacePending bool
 	ifaceWG      sync.WaitGroup
@@ -301,9 +319,19 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 
 func (o *Outbound) newDialWire(sessionCtx context.Context) func(addr *net.UDPAddr) (net.Conn, error) {
 	return func(addr *net.UDPAddr) (net.Conn, error) {
-		dialCtx, cancel := context.WithTimeout(sessionCtx, o.connectTimeout)
+		dialCtx, cancel := context.WithTimeout(adapter.ContextForMultiplexSession(sessionCtx), o.connectTimeout)
 		defer cancel()
-		return o.outboundDialer.DialContext(dialCtx, N.NetworkUDP, M.SocksaddrFromNet(addr).Unwrap())
+		conn, err := o.outboundDialer.DialContext(dialCtx, N.NetworkUDP, M.SocksaddrFromNet(addr).Unwrap())
+		if err != nil {
+			return nil, err
+		}
+		if deadline.NeedAdditionalReadDeadline(conn) {
+			return newDeadlineWireConn(conn), nil
+		}
+		if derr := conn.SetReadDeadline(time.Time{}); errors.Is(derr, os.ErrInvalid) || errors.Is(derr, errors.ErrUnsupported) {
+			return newDeadlineWireConn(conn), nil
+		}
+		return conn, nil
 	}
 }
 
@@ -326,27 +354,16 @@ func (o *Outbound) Close() error {
 	}
 	o.closed = true
 	o.closeCancel()
-	starting := o.starting
-	client := o.client
-	clientCancel := o.clientCancel
-	app := o.app
-	o.client = nil
-	o.clientCtx = nil
-	o.clientCancel = nil
-	o.app = nil
+	if o.starting != nil {
+		o.starting.cancel()
+		o.starting = nil
+	}
+	active := o.active
+	o.active = nil
 	o.mu.Unlock()
 
-	if starting != nil {
-		<-starting.done
-	}
-	if clientCancel != nil {
-		clientCancel()
-	}
-	if app != nil {
-		_ = app.Close()
-	}
-	if client != nil {
-		client.Wait()
+	if active != nil {
+		active.close()
 	}
 	o.ifaceWG.Wait()
 	o.teardownWG.Wait()
@@ -355,7 +372,16 @@ func (o *Outbound) Close() error {
 
 func (o *Outbound) InterfaceUpdated(_ context.Context) {
 	o.mu.Lock()
-	if o.closed || o.client == nil {
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	if o.starting != nil {
+		st := o.starting
+		o.starting = nil
+		st.cancel()
+	}
+	if o.active == nil {
 		o.mu.Unlock()
 		return
 	}
@@ -378,13 +404,12 @@ func (o *Outbound) InterfaceUpdated(_ context.Context) {
 				o.mu.Unlock()
 				return
 			}
-			client := o.client
-			clientCtx := o.clientCtx
+			active := o.active
 			o.ifacePending = false
 			o.mu.Unlock()
 
-			if client != nil {
-				client.HandleInterfaceUpdate(clientCtx)
+			if active != nil {
+				active.client.HandleInterfaceUpdate(active.ctx)
 			}
 
 			o.mu.Lock()
@@ -403,71 +428,143 @@ func (o *Outbound) MultiplexEnabled() bool {
 }
 
 func (o *Outbound) SetKeepIdleConnections(keep bool) {
-	o.keepIdle.Store(keep)
+	o.mu.Lock()
+	o.closeIdle = !keep
+	o.mu.Unlock()
+	if !keep {
+		o.CloseIdleConnections()
+	}
 }
 
 func (o *Outbound) CloseIdleConnections() {
-	if o.keepIdle.Load() {
-		return
-	}
 	o.mu.Lock()
-	if o.closed || o.client == nil || o.client.StreamsOpen() > 0 || o.openPacketConns.Load() > 0 {
+	if o.closed || o.active == nil || o.active.streams > 0 {
 		o.mu.Unlock()
 		return
 	}
-	client := o.client
-	clientCancel := o.clientCancel
-	app := o.app
-	o.client = nil
-	o.clientCtx = nil
-	o.clientCancel = nil
-	o.app = nil
+	active := o.active
+	o.active = nil
 	o.teardownWG.Add(1)
 	o.mu.Unlock()
+
 	defer o.teardownWG.Done()
-
-	if clientCancel != nil {
-		clientCancel()
-	}
-	if app != nil {
-		_ = app.Close()
-	}
-	if client != nil {
-		client.Wait()
-	}
+	active.close()
 }
 
-func (o *Outbound) ensureClient(ctx context.Context) (*relay.Client, error) {
+func (o *Outbound) hasActiveClient() bool {
 	o.mu.Lock()
-	if o.closed {
-		o.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	if o.client != nil {
-		client := o.client
-		o.mu.Unlock()
-		return client, nil
-	}
-	st := o.starting
-	if st == nil {
-		st = &clientStart{done: make(chan struct{})}
-		o.starting = st
-		go o.runStart(st)
-	}
-	o.mu.Unlock()
+	defer o.mu.Unlock()
+	return o.active != nil
+}
 
-	select {
-	case <-st.done:
-		return st.client, st.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-o.closeCtx.Done():
-		return nil, net.ErrClosed
+func (o *Outbound) releaseStreamLocked(inst *clientInstance, keepSession bool) *clientInstance {
+	inst.streams--
+	if o.active == inst && o.closeIdle && !keepSession && inst.streams <= 0 {
+		o.active = nil
+		o.teardownWG.Add(1)
+		return inst
+	}
+	return nil
+}
+
+func (o *Outbound) finishAsyncTeardown(inst *clientInstance) {
+	if inst == nil {
+		return
+	}
+	go func() {
+		defer o.teardownWG.Done()
+		inst.close()
+	}()
+}
+
+func (o *Outbound) releaseStream(inst *clientInstance, keepSession bool) {
+	o.mu.Lock()
+	toClose := o.releaseStreamLocked(inst, keepSession)
+	o.mu.Unlock()
+	o.finishAsyncTeardown(toClose)
+}
+
+func (o *Outbound) acquireClient(ctx context.Context) (*clientInstance, error) {
+	for {
+		o.mu.Lock()
+		if o.closed {
+			o.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if o.active != nil {
+			inst := o.active
+			inst.streams++
+			o.mu.Unlock()
+			return inst, nil
+		}
+		st := o.starting
+		if st == nil {
+			startCtx, startCancel := context.WithCancel(o.closeCtx)
+			st = &clientStart{
+				done:   make(chan struct{}),
+				cancel: startCancel,
+			}
+			o.starting = st
+			o.teardownWG.Add(1)
+			go o.runStart(st, startCtx)
+		}
+		st.waiters++
+		o.mu.Unlock()
+
+		select {
+		case <-st.done:
+			o.mu.Lock()
+			if st.err != nil {
+				o.mu.Unlock()
+				return nil, st.err
+			}
+			inst := st.inst
+			if o.closed {
+				var toClose *clientInstance
+				if inst != nil {
+					toClose = o.releaseStreamLocked(inst, false)
+				}
+				o.mu.Unlock()
+				o.finishAsyncTeardown(toClose)
+				return nil, net.ErrClosed
+			}
+			if inst == nil {
+				o.mu.Unlock()
+				continue
+			}
+			o.mu.Unlock()
+			return inst, nil
+		case <-ctx.Done():
+			var toClose *clientInstance
+			o.mu.Lock()
+			if !st.finished {
+				st.waiters--
+			} else if st.inst != nil {
+				toClose = o.releaseStreamLocked(st.inst, false)
+			}
+			o.mu.Unlock()
+			o.finishAsyncTeardown(toClose)
+			return nil, ctx.Err()
+		case <-o.closeCtx.Done():
+			var toClose *clientInstance
+			o.mu.Lock()
+			if !st.finished {
+				st.waiters--
+			} else if st.inst != nil {
+				toClose = o.releaseStreamLocked(st.inst, false)
+			}
+			o.mu.Unlock()
+			o.finishAsyncTeardown(toClose)
+			return nil, net.ErrClosed
+		}
 	}
 }
 
-func (o *Outbound) runStart(st *clientStart) {
-	resolveCtx, cancelResolve := context.WithTimeout(o.closeCtx, o.connectTimeout)
+func (o *Outbound) runStart(st *clientStart, startCtx context.Context) {
+	defer o.teardownWG.Done()
+	defer st.cancel()
+
+	resolveCtx, cancelResolve := context.WithTimeout(startCtx, o.connectTimeout)
 	servers, err := o.resolveEndpoints(resolveCtx, o.endpoints)
 	var also []netip.AddrPort
 	if err == nil && len(o.alsoTargets) > 0 {
@@ -501,13 +598,20 @@ func (o *Outbound) runStart(st *clientStart) {
 		client = relay.NewPacketClient(app, servers, cfg, o.keepalive)
 	}
 
+	stopStartLink := context.AfterFunc(startCtx, sessionCancel)
 	handshakeTimer := time.AfterFunc(o.connectTimeout, sessionCancel)
 	err = client.Start(sessionCtx)
-	if !handshakeTimer.Stop() && err == nil {
-		sessionCancel()
-		client.Wait()
-		_ = app.Close()
-		err = context.DeadlineExceeded
+	timerStopped := handshakeTimer.Stop()
+	linkStopped := stopStartLink()
+	if err == nil {
+		if !linkStopped {
+			err = startCtx.Err()
+			if err == nil {
+				err = context.Canceled
+			}
+		} else if !timerStopped {
+			err = context.DeadlineExceeded
+		}
 	}
 	if err != nil {
 		sessionCancel()
@@ -518,22 +622,45 @@ func (o *Outbound) runStart(st *clientStart) {
 	}
 
 	o.mu.Lock()
-	if o.closed {
-		o.starting = nil
+	if o.closed || o.starting != st {
+		if o.starting == st {
+			o.starting = nil
+		}
+		st.finished = true
+		if o.closed {
+			st.err = net.ErrClosed
+		} else {
+			st.err = context.Canceled
+		}
 		o.mu.Unlock()
 		sessionCancel()
 		client.Wait()
 		_ = app.Close()
-		st.err = net.ErrClosed
 		close(st.done)
 		return
 	}
-	o.client = client
-	o.clientCtx = sessionCtx
-	o.clientCancel = sessionCancel
-	o.app = app
+	if o.closeIdle && st.waiters == 0 {
+		o.starting = nil
+		st.finished = true
+		st.err = context.Canceled
+		o.mu.Unlock()
+		sessionCancel()
+		client.Wait()
+		_ = app.Close()
+		close(st.done)
+		return
+	}
+	inst := &clientInstance{
+		client:  client,
+		ctx:     sessionCtx,
+		cancel:  sessionCancel,
+		app:     app,
+		streams: st.waiters,
+	}
+	o.active = inst
 	o.starting = nil
-	st.client = client
+	st.inst = inst
+	st.finished = true
 	o.mu.Unlock()
 
 	target := servers[0]
@@ -549,6 +676,7 @@ func (o *Outbound) finishStartError(st *clientStart, err error) {
 	if o.starting == st {
 		o.starting = nil
 	}
+	st.finished = true
 	st.err = err
 	o.mu.Unlock()
 	close(st.done)
@@ -667,35 +795,45 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 			return nil, os.ErrInvalid
 		}
 		o.logger.InfoContext(ctx, "outbound connection to ", destination)
-		client, err := o.ensureClient(ctx)
+		keepSession := adapter.KeepSessionFromContext(ctx)
+		inst, err := o.acquireClient(ctx)
 		if err != nil {
 			return nil, err
 		}
-		conn, err := client.OpenStream(destination.String())
+		conn, err := inst.client.OpenStream(destination.String())
 		if errors.Is(err, relay.ErrNoStreams) {
+			o.releaseStream(inst, false)
 			return nil, E.Cause(err, "tsubasa server does not support streams")
 		}
 		if err != nil {
+			o.releaseStream(inst, false)
 			return nil, err
 		}
-		return newStreamConn(conn, destination), nil
+		return newStreamConn(conn, destination, func() {
+			o.releaseStream(inst, keepSession)
+		}), nil
 	case N.NetworkUDP:
 		if !o.allowNetwork(N.NetworkUDP) {
 			return nil, os.ErrInvalid
 		}
 		o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-		client, err := o.ensureClient(ctx)
+		keepSession := adapter.KeepSessionFromContext(ctx)
+		inst, err := o.acquireClient(ctx)
 		if err != nil {
 			return nil, err
 		}
-		flow, err := client.OpenUDP(destination.String())
+		flow, err := inst.client.OpenUDP(destination.String())
 		if errors.Is(err, relay.ErrNoStreams) {
+			o.releaseStream(inst, false)
 			return nil, E.Cause(err, "tsubasa server does not support UDP datagram streams")
 		}
 		if err != nil {
+			o.releaseStream(inst, false)
 			return nil, err
 		}
-		return newBoundDatagramConn(flow, destination), nil
+		return newBoundDatagramConn(flow, destination, func() {
+			o.releaseStream(inst, keepSession)
+		}), nil
 	default:
 		return nil, os.ErrInvalid
 	}
@@ -710,17 +848,16 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Destination = destination
 	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 
-	o.openPacketConns.Add(1)
-	client, err := o.ensureClient(ctx)
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	inst, err := o.acquireClient(ctx)
 	if err != nil {
-		o.openPacketConns.Add(-1)
 		return nil, err
 	}
-	if !client.DatagramsAvailable() {
-		o.openPacketConns.Add(-1)
+	if !inst.client.DatagramsAvailable() {
+		o.releaseStream(inst, false)
 		return nil, E.Cause(relay.ErrNoStreams, "tsubasa server does not support UDP datagram streams")
 	}
-	return newOutboundPacketConn(client, o.udpTimeout, func() {
-		o.openPacketConns.Add(-1)
+	return newOutboundPacketConn(inst.client, o.udpTimeout, func() {
+		o.releaseStream(inst, keepSession)
 	}), nil
 }

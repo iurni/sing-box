@@ -56,11 +56,13 @@ var (
 type streamConn struct {
 	net.Conn
 	remoteAddr net.Addr
+	closeOnce  sync.Once
+	onClose    func()
 }
 
 var _ N.WriteCloser = (*streamConn)(nil)
 
-func newStreamConn(conn net.Conn, remote M.Socksaddr) *streamConn {
+func newStreamConn(conn net.Conn, remote M.Socksaddr, onClose func()) *streamConn {
 	var remoteAddr net.Addr = &net.TCPAddr{IP: net.IPv4zero}
 	if remote.IsValid() {
 		if remote.IsDomain() {
@@ -72,6 +74,7 @@ func newStreamConn(conn net.Conn, remote M.Socksaddr) *streamConn {
 	return &streamConn{
 		Conn:       conn,
 		remoteAddr: remoteAddr,
+		onClose:    onClose,
 	}
 }
 
@@ -81,6 +84,14 @@ func (c *streamConn) LocalAddr() net.Addr {
 
 func (c *streamConn) RemoteAddr() net.Addr {
 	return c.remoteAddr
+}
+
+func (c *streamConn) Close() error {
+	err := c.Conn.Close()
+	if c.onClose != nil {
+		c.closeOnce.Do(c.onClose)
+	}
+	return err
 }
 
 func (c *streamConn) CloseWrite() error {
@@ -95,16 +106,19 @@ func (c *streamConn) CloseWrite() error {
 type boundDatagramConn struct {
 	flow        relay.DatagramFlow
 	destination M.Socksaddr
+	closeOnce   sync.Once
+	onClose     func()
 }
 
 var (
 	_ N.ExtendedConn = (*boundDatagramConn)(nil)
 )
 
-func newBoundDatagramConn(flow relay.DatagramFlow, destination M.Socksaddr) *boundDatagramConn {
+func newBoundDatagramConn(flow relay.DatagramFlow, destination M.Socksaddr, onClose func()) *boundDatagramConn {
 	return &boundDatagramConn{
 		flow:        flow,
 		destination: destination.Unwrap(),
+		onClose:     onClose,
 	}
 }
 
@@ -153,7 +167,11 @@ func (c *boundDatagramConn) WriteBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *boundDatagramConn) Close() error {
-	return c.flow.Close()
+	err := c.flow.Close()
+	if c.onClose != nil {
+		c.closeOnce.Do(c.onClose)
+	}
+	return err
 }
 
 func (c *boundDatagramConn) LocalAddr() net.Addr {
@@ -247,6 +265,7 @@ type outboundPacketConn struct {
 
 	recvCh chan receivedDatagram
 	closed chan struct{}
+	flowWG sync.WaitGroup
 
 	mu           sync.Mutex
 	isClosed     bool
@@ -322,6 +341,7 @@ func (c *outboundPacketConn) getOrOpenFlow(destination M.Socksaddr) (*udpFlowEnt
 	entry := &udpFlowEntry{flow: flow}
 	entry.lastUsed.Store(now)
 	c.flows[destination] = entry
+	c.flowWG.Add(1)
 	c.mu.Unlock()
 
 	go c.readFlowLoop(destination, entry)
@@ -356,8 +376,14 @@ func (c *outboundPacketConn) removeFlow(destination M.Socksaddr, entry *udpFlowE
 }
 
 func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlowEntry) {
+	defer c.flowWG.Done()
 	defer c.removeFlow(destination, entry)
 	for {
+		select {
+		case <-c.closed:
+			return
+		default:
+		}
 		if c.udpTimeout > 0 {
 			_ = entry.flow.SetReadDeadline(time.Now().Add(c.udpTimeout))
 		}
@@ -365,14 +391,19 @@ func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlo
 		if err != nil {
 			return
 		}
+		select {
+		case <-c.closed:
+			return
+		default:
+		}
 		entry.lastUsed.Store(time.Now().UnixNano())
 		b := buf.NewSize(len(pkt))
 		_, _ = b.Write(pkt)
 		select {
-		case c.recvCh <- receivedDatagram{buffer: b, source: destination}:
 		case <-c.closed:
 			b.Release()
 			return
+		case c.recvCh <- receivedDatagram{buffer: b, source: destination}:
 		default:
 			b.Release()
 			// Drop on full queue to avoid blocking the session receive loop.
@@ -517,9 +548,7 @@ func (c *outboundPacketConn) Close() error {
 	for _, entry := range flows {
 		_ = entry.flow.Close()
 	}
-	if c.onClose != nil {
-		c.onClose()
-	}
+	c.flowWG.Wait()
 	for {
 		select {
 		case pkt := <-c.recvCh:
@@ -527,6 +556,9 @@ func (c *outboundPacketConn) Close() error {
 				pkt.buffer.Release()
 			}
 		default:
+			if c.onClose != nil {
+				c.onClose()
+			}
 			return nil
 		}
 	}
@@ -551,4 +583,214 @@ func (c *outboundPacketConn) SetReadDeadline(t time.Time) error {
 
 func (c *outboundPacketConn) SetWriteDeadline(time.Time) error {
 	return nil
+}
+
+const maxWireDatagramSize = 65536
+
+type wireReadResult struct {
+	buf []byte
+	n   int
+	err error
+}
+
+// deadlineWireConn adapts a detour net.Conn whose underlying transport cannot
+// safely interrupt blocked Reads via SetReadDeadline (for example VLESS/VMess/
+// Trojan/Mieru/UoT/WS/gRPC/H2 packet connections). A single persistent reader
+// goroutine reuses two datagram buffers so SetReadDeadline wakes blocked Reads
+// immediately without touching inner framing or spawning per-packet goroutines.
+type deadlineWireConn struct {
+	net.Conn
+
+	startOnce sync.Once
+	free      chan []byte
+	ready     chan wireReadResult
+	closed    chan struct{}
+	readDone  chan struct{}
+
+	mu           sync.Mutex
+	isClosed     bool
+	readErr      error
+	readDeadline time.Time
+	deadlineWake chan struct{}
+}
+
+func newDeadlineWireConn(conn net.Conn) *deadlineWireConn {
+	return &deadlineWireConn{
+		Conn:         conn,
+		free:         make(chan []byte, 2),
+		ready:        make(chan wireReadResult, 2),
+		closed:       make(chan struct{}),
+		readDone:     make(chan struct{}),
+		deadlineWake: make(chan struct{}),
+	}
+}
+
+func (c *deadlineWireConn) startReadLoop() {
+	c.startOnce.Do(func() {
+		c.mu.Lock()
+		closed := c.isClosed
+		c.mu.Unlock()
+		if closed {
+			close(c.readDone)
+			return
+		}
+		c.free <- make([]byte, maxWireDatagramSize)
+		c.free <- make([]byte, maxWireDatagramSize)
+		go c.readLoop()
+	})
+}
+
+func (c *deadlineWireConn) readLoop() {
+	defer close(c.readDone)
+	for {
+		select {
+		case <-c.closed:
+			return
+		default:
+		}
+		var b []byte
+		select {
+		case b = <-c.free:
+		case <-c.closed:
+			return
+		}
+		n, err := c.Conn.Read(b)
+		if err != nil {
+			c.mu.Lock()
+			c.readErr = err
+			c.mu.Unlock()
+		}
+		select {
+		case c.ready <- wireReadResult{buf: b, n: n, err: err}:
+		case <-c.closed:
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *deadlineWireConn) deliverRead(item wireReadResult, p []byte) (int, error) {
+	n := copy(p, item.buf[:item.n])
+	err := item.err
+	if item.n > len(p) && err == nil {
+		err = io.ErrShortBuffer
+	}
+	if item.buf != nil {
+		c.free <- item.buf
+	}
+	return n, err
+}
+
+func (c *deadlineWireConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.isClosed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	c.mu.Unlock()
+	c.startReadLoop()
+
+	for {
+		c.mu.Lock()
+		if c.isClosed {
+			c.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		dl := c.readDeadline
+		wake := c.deadlineWake
+		c.mu.Unlock()
+
+		var wait time.Duration
+		if !dl.IsZero() {
+			wait = time.Until(dl)
+			if wait <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+		}
+
+		select {
+		case item := <-c.ready:
+			return c.deliverRead(item, p)
+		default:
+		}
+
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if !dl.IsZero() {
+			timer = time.NewTimer(wait)
+			timerCh = timer.C
+		}
+
+		select {
+		case item := <-c.ready:
+			if timer != nil {
+				timer.Stop()
+			}
+			return c.deliverRead(item, p)
+		case <-c.closed:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, net.ErrClosed
+		case <-c.readDone:
+			if timer != nil {
+				timer.Stop()
+			}
+			select {
+			case item := <-c.ready:
+				return c.deliverRead(item, p)
+			default:
+			}
+			c.mu.Lock()
+			err := c.readErr
+			c.mu.Unlock()
+			if err == nil {
+				err = io.EOF
+			}
+			return 0, err
+		case <-timerCh:
+			return 0, os.ErrDeadlineExceeded
+		case <-wake:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+	}
+}
+
+func (c *deadlineWireConn) Close() error {
+	c.mu.Lock()
+	if !c.isClosed {
+		c.isClosed = true
+		close(c.closed)
+	}
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *deadlineWireConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+
+func (c *deadlineWireConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	close(c.deadlineWake)
+	c.deadlineWake = make(chan struct{})
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *deadlineWireConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+func (c *deadlineWireConn) NeedAdditionalReadDeadline() bool {
+	return false
+}
+
+func (c *deadlineWireConn) Upstream() any {
+	return c.Conn
 }

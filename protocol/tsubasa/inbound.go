@@ -133,6 +133,9 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.server != nil {
+		return E.New("tsubasa server is already started")
+	}
 
 	var (
 		wire    relay.PacketWire
@@ -228,7 +231,7 @@ func (h *Inbound) LocalAddr() net.Addr {
 
 func (h *Inbound) handleTCPStream(_ context.Context, conn net.Conn, peer netip.AddrPort, user, target string) {
 	ctx := log.ContextWithNewID(h.ctx)
-	destination := M.ParseSocksaddr(target)
+	destination := M.ParseSocksaddr(target).Unwrap()
 	if !destination.IsValid() {
 		_ = conn.Close()
 		h.logger.DebugContext(ctx, "invalid tsubasa TCP target: ", target)
@@ -240,12 +243,12 @@ func (h *Inbound) handleTCPStream(_ context.Context, conn net.Conn, peer netip.A
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source, " to ", metadata.Destination)
 	}
-	h.router.RouteConnectionEx(ctx, newStreamConn(conn, metadata.Source), metadata, nil)
+	h.router.RouteConnectionEx(ctx, newStreamConn(conn, metadata.Source, nil), metadata, nil)
 }
 
 func (h *Inbound) handleUDPStream(_ context.Context, flow relay.DatagramFlow, peer netip.AddrPort, user, target string) {
 	ctx := log.ContextWithNewID(h.ctx)
-	destination := M.ParseSocksaddr(target)
+	destination := M.ParseSocksaddr(target).Unwrap()
 	if !destination.IsValid() {
 		_ = flow.Close()
 		h.logger.DebugContext(ctx, "invalid tsubasa UDP target: ", target)
@@ -269,10 +272,10 @@ func (h *Inbound) buildMetadata(peer netip.AddrPort, user string, destination M.
 	metadata.InboundDetour = h.listenOptions.Detour
 	if addr := h.LocalAddr(); addr != nil {
 		//nolint:staticcheck
-		metadata.OriginDestination = M.SocksaddrFromNet(addr)
+		metadata.OriginDestination = M.SocksaddrFromNet(addr).Unwrap()
 	}
 	if peer.IsValid() {
-		metadata.Source = M.SocksaddrFromNetIP(peer)
+		metadata.Source = M.SocksaddrFromNetIP(peer).Unwrap()
 	}
 	metadata.Destination = destination
 	metadata.User = user
