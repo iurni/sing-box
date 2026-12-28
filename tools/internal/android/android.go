@@ -1094,8 +1094,9 @@ func ValidateNativeCore(native []byte, version string) error {
 		!bytes.Contains(native, []byte(version)) {
 		return errors.New("The APK does not contain this custom Baidu core / expected core version.")
 	}
-	if !bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/mieru.NewOutbound")) {
-		return errors.New("The APK libbox does not contain the custom mieru outbound.")
+	if !bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/mieru.NewOutbound")) ||
+		!bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/mieru.NewInbound")) {
+		return errors.New("The APK libbox does not contain the custom mieru protocol.")
 	}
 	if !bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound")) ||
 		!bytes.Contains(native, []byte("github.com/sagernet/sing-box/protocol/tsubasa.NewInbound")) {
@@ -1227,12 +1228,44 @@ func applyFileOverlay(filePath string, overlay func(string) (string, error)) err
 	return os.WriteFile(filePath, []byte(patched), 0o644)
 }
 
+func OverlayShortcuts(source string) (string, error) {
+	const oldPkg = `android:targetPackage="io.nekohasekai.sfa"`
+	const newPkg = `android:targetPackage="` + AppID + `"`
+	if strings.Count(source, oldPkg) != 1 {
+		return "", errors.New("Upstream Android shortcuts.xml format changed; update the build overlay.")
+	}
+	return strings.Replace(source, oldPkg, newPkg, 1), nil
+}
+
+func OverlayVendorUpdateSources(source string) (string, error) {
+	const oldSources = `override val updateSources = listOf(UpdateSource.GITHUB, UpdateSource.FDROID)`
+	const newSources = `override val updateSources = listOf(UpdateSource.GITHUB)`
+	if strings.Count(source, oldSources) != 1 {
+		return "", errors.New("Upstream Android Vendor.kt updateSources changed; update the build overlay.")
+	}
+	const oldCheck = `UpdateSource.FDROID -> checkFDroidUpdate(Application.application)`
+	const newCheck = `UpdateSource.FDROID -> {
+            val track = UpdateTrack.fromString(Settings.updateTrack)
+            GitHubUpdateChecker().use { checker ->
+                checker.checkUpdate(track, Settings.githubToken)
+            }
+        }`
+	if strings.Count(source, oldCheck) != 1 {
+		return "", errors.New("Upstream Android Vendor.kt checkUpdateAsync changed; update the build overlay.")
+	}
+	updated := strings.Replace(source, oldSources, newSources, 1)
+	updated = strings.Replace(updated, oldCheck, newCheck, 1)
+	return updated, nil
+}
+
 func overlayClient(client pinnedClientInfo, version string, versionCode int) error {
 	overlays := []struct {
 		rel string
 		fn  func(string) (string, error)
 	}{
 		{"app/build.gradle.kts", OverlayGradle},
+		{"app/src/main/res/xml/shortcuts.xml", OverlayShortcuts},
+		{"app/src/other/java/io/nekohasekai/sfa/vendor/Vendor.kt", OverlayVendorUpdateSources},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HookStatusClient.kt", OverlayHookStatusClient},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HookErrorClient.kt", OverlayHookErrorClient},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HTTPClient.kt", OverlayHTTPClient},
@@ -1443,7 +1476,7 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	versionRe := regexp.MustCompile(`^` + regexp.QuoteMeta(upstreamTag[1:]) + `-baidu\.[0-9]+$`)
+	versionRe := regexp.MustCompile(`^` + regexp.QuoteMeta(upstreamTag[1:]) + `-baidu\.[1-9][0-9]*$`)
 	if !versionRe.MatchString(version) {
 		return errors.New("App version must match the stable fork release and Actions run ID.")
 	}

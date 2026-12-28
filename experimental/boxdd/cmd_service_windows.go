@@ -325,20 +325,35 @@ func startServiceAndWait(service *mgr.Service) error {
 }
 
 func stopServiceAndWait(service *mgr.Service) error {
-	status, err := service.Query()
-	if err != nil {
-		return E.Cause(err, "query service status")
-	}
-	if status.State == svc.Stopped {
-		return nil
-	}
-	if status.State != svc.StopPending {
-		_, err = service.Control(svc.Stop)
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		status, err := service.Query()
 		if err != nil {
-			return E.Cause(err, "stop service")
+			return E.Cause(err, "query service status")
 		}
+		if status.State == svc.Stopped {
+			return nil
+		}
+		if status.State == svc.StartPending {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if status.State != svc.StopPending {
+			_, err = service.Control(svc.Stop)
+			if err != nil {
+				if errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+					return nil
+				}
+				if errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				return E.Cause(err, "stop service")
+			}
+		}
+		return waitServiceState(service, svc.Stopped)
 	}
-	return waitServiceState(service, svc.Stopped)
+	return E.New("timeout waiting for service to accept stop control")
 }
 
 func waitServiceState(service *mgr.Service, state svc.State) error {

@@ -1,13 +1,14 @@
 # 百度 CONNECT 扩展
 
 这是基于 SagerNet/sing-box 的个人 fork，工作分支为 `custom`。
-它新增 `type: "baidu"` 出站，保留上游内核功能。当前上游稳定版记录在
-[版本标记](.github/baidu-upstream-version) 中。
+它保留上游内核功能，并新增以下定制扩展（当前上游稳定版记录在 [版本标记](.github/baidu-upstream-version) 中）：
 
-本分支也支持 `type: "mieru"` 入站和出站，配置和限制见
-[mieru 出站](docs/configuration/outbound/mieru.zh.md)及[入站](docs/configuration/inbound/mieru.zh.md)。
+- `type: "baidu"` 出站：见 [百度出站文档](docs/configuration/outbound/baidu.md)。
+- `type: "mieru"` 入站与出站：见 [mieru 出站](docs/configuration/outbound/mieru.zh.md) 及 [入站](docs/configuration/inbound/mieru.zh.md)。
+- `type: "tsubasa"` 入站与出站：见 [tsubasa 出站](docs/configuration/outbound/tsubasa.zh.md) 及 [入站](docs/configuration/inbound/tsubasa.zh.md)（`tsubasa` 组件遵循 [PolyForm Noncommercial License 1.0.0](third_party/tsubasa/LICENSE)）。
+- 远程订阅 `age` 解密：支持 X25519 与后量子 MLKEM768-X25519 密钥解密远程配置。
 
-协议根据用户提供的 Android 核心进行静态分析，再独立编写源码。
+`baidu` 协议根据用户提供的 Android 核心进行静态分析，再独立编写源码。
 请求会发送真实目标地址，以及 `Host`、`User-Agent` 和 `X-T5-Auth` 三个头。
 普通 HTTP 出站的 `del_host` 或自定义请求行不能替代这个出站。
 
@@ -18,7 +19,7 @@
 - `SFW-<版本>-x64.exe`：Windows amd64 安装程序，应用名称 `sing-box Baidu`。
 - `SFA-Baidu-<版本>-arm64-v8a.apk`：Android arm64-v8a 安装包，应用名称 `SFA Baidu`，最低 Android 7。
 
-两者都内置本分支的 `baidu` 出站，使用固定的私人签名，支持后续同签名更新。
+两者都内置本分支的 `baidu`、`mieru`、`tsubasa` 协议及远程订阅 `age` 解密，使用固定的私人签名，支持后续同签名更新。
 安装身份及配置独立，可与官方客户端并存；在应用中导入自己的完整 JSON 配置即可。
 Windows 自签证书属于本 fork，首次安装可能有未知发行者提示。
 详情见 [Windows 客户端](docs/custom/windows-client.md) 和 [Android APK](docs/custom/android-apk.md)。

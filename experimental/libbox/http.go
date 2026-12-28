@@ -258,14 +258,30 @@ func (h *httpResponse) errorString() string {
 	return fmt.Sprint("HTTP ", h.Status, ": ", content)
 }
 
+func (h *httpResponse) readBodyBounded(limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(h.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, E.New("age-encrypted HTTP response exceeds ", limit, " bytes")
+	}
+	return data, nil
+}
+
 func (h *httpResponse) GetContent() (*StringBox, error) {
 	h.getContentOnce.Do(func() {
 		defer h.Body.Close()
-		h.content, h.contentError = io.ReadAll(h.Body)
+		hasKey := strings.TrimSpace(trimUTF8BOMString(h.ageSecretKey)) != ""
+		if hasKey && h.StatusCode == http.StatusOK {
+			h.content, h.contentError = h.readBodyBounded(maxAgeCiphertextSize)
+		} else {
+			h.content, h.contentError = io.ReadAll(h.Body)
+		}
 		if h.contentError != nil {
 			return
 		}
-		if h.StatusCode == http.StatusOK && (strings.TrimSpace(h.ageSecretKey) != "" || IsAgeEncrypted(h.content)) {
+		if h.StatusCode == http.StatusOK && (hasKey || IsAgeEncrypted(h.content)) {
 			h.content, h.contentError = DecryptAge(h.content, h.ageSecretKey)
 		}
 	})
@@ -277,6 +293,17 @@ func (h *httpResponse) GetContent() (*StringBox, error) {
 
 func (h *httpResponse) WriteTo(path string) error {
 	defer h.Body.Close()
+	if strings.TrimSpace(trimUTF8BOMString(h.ageSecretKey)) != "" && h.StatusCode == http.StatusOK {
+		raw, err := h.readBodyBounded(maxAgeCiphertextSize)
+		if err != nil {
+			return err
+		}
+		plain, err := DecryptAge(raw, h.ageSecretKey)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(path, plain, 0o644)
+	}
 	file, err := os.Create(path)
 	if err != nil {
 		return err
@@ -287,6 +314,23 @@ func (h *httpResponse) WriteTo(path string) error {
 
 func (h *httpResponse) WriteToWithProgress(path string, handler HTTPResponseWriteToProgressHandler) error {
 	defer h.Body.Close()
+	if strings.TrimSpace(trimUTF8BOMString(h.ageSecretKey)) != "" && h.StatusCode == http.StatusOK {
+		raw, err := h.readBodyBounded(maxAgeCiphertextSize)
+		if err != nil {
+			return err
+		}
+		plain, err := DecryptAge(raw, h.ageSecretKey)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, plain, 0o644); err != nil {
+			return err
+		}
+		if handler != nil {
+			handler.Update(int64(len(plain)), int64(len(plain)))
+		}
+		return nil
+	}
 	file, err := os.Create(path)
 	if err != nil {
 		return err

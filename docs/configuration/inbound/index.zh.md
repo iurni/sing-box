@@ -31,7 +31,8 @@
 | `hysteria2`   | [Hysteria2](./hysteria2/)     | :material-close: |
 | `vless`       | [VLESS](./vless/)             | TCP              |
 | `anytls`      | [AnyTLS](./anytls/)           | TCP              |
-| `mieru`        | [mieru](./mieru/)               |
+| `mieru`       | [mieru](./mieru/)             | :material-close: |
+| `tsubasa`     | [Tsubasa](./tsubasa/)         | :material-close: |
 | `snell`       | [Snell](./snell/)             | TCP              |
 | `tun`         | [Tun](./tun/)                 | :material-close: |
 | `redirect`    | [Redirect](./redirect/)       | :material-close: |

@@ -16,6 +16,7 @@ on:
       - '.github/mieru-*'
       - '.github/tsubasa-*'
       - '.github/workflows/baidu-*.yml'
+      - 'docs/custom/RELEASE-NOTES.md'
   pull_request:
     branches: [custom]
   workflow_dispatch:
@@ -30,8 +31,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: baidu-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: baidu-build-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' && inputs.publish_release) && 'release' || 'ci' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
 
 jobs:
   pipeline:

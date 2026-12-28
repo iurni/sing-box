@@ -370,9 +370,12 @@ function Copy-VerifiedDirectoryTree`)
 	replace(c("src/main/applicationPaths.ts"), `join(app.getPath("appData"), "sing-box")`, `join(app.getPath("appData"), "sing-box-baidu")`)
 	replaceN(c("src/main/applicationPaths.ts"), `C:\\ProgramData\\sing-box-daemon`, `C:\\ProgramData\\sing-box-baidu-daemon`, 2)
 	replace(c("src/main/index.ts"), `"io.nekohasekai.sfw"`, `"io.github.iurni.sfw.baidu"`)
-	// Do not take over the official client's protocol association on first start.
+	// Do not take over the official client's protocol association on first start,
+	// while still accepting internal sing-box:taildrop notification URLs from the daemon.
 	replace(c("src/main/index.ts"), `app.setAsDefaultProtocolClient("sing-box")`, `app.setAsDefaultProtocolClient("sing-box-baidu")`)
-	replaceN(c("src/main/index.ts"), `sing-box:`, `sing-box-baidu:`, 3)
+	replace(c("src/main/index.ts"), `if (parsed.protocol !== "sing-box:")`, `if (parsed.protocol !== "sing-box-baidu:" && parsed.protocol !== "sing-box:")`)
+	replace(c("src/main/index.ts"), "new URL(`sing-box://${parsed.pathname}${parsed.search}${parsed.hash}`)", "new URL(`${parsed.protocol}//${parsed.pathname}${parsed.search}${parsed.hash}`)")
+	replace(c("src/main/index.ts"), `argument.startsWith("sing-box://")`, `argument.startsWith("sing-box-baidu://")`)
 	replace(c("src/main/updates.ts"), `https://api.github.com/repos/SagerNet/sing-box/releases`, `https://api.github.com/repos/iurni/sing-box/releases`)
 	replace(c("src/main/updates.ts"), `const APP_IS_PRERELEASE = prerelease(__APP_VERSION__) !== null;`,
 		`const APP_IS_PRERELEASE = !/^\d+\.\d+\.\d+-baidu\.\d+$/.test(__APP_VERSION__) && prerelease(__APP_VERSION__) !== null;`)
@@ -1140,10 +1143,26 @@ func ValidateCustomOutbounds(data []byte) error {
 			return fmt.Errorf("Packaged daemon is missing the %s outbound.", name)
 		}
 	}
-	if !bytes.Contains(data, []byte("github.com/sagernet/sing-box/protocol/tsubasa.NewInbound")) {
-		return errors.New("Packaged daemon is missing the tsubasa inbound.")
+	for _, name := range []string{"mieru", "tsubasa"} {
+		if !bytes.Contains(data, []byte("github.com/sagernet/sing-box/protocol/"+name+".NewInbound")) {
+			return fmt.Errorf("Packaged daemon is missing the %s inbound.", name)
+		}
 	}
 	return nil
+}
+
+var reRustToolchainChannel = regexp.MustCompile(`(?m)^\s*channel\s*=\s*"([^"]+)"`)
+
+func readRustVersion(clientRoot string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(clientRoot, "rust-toolchain.toml"))
+	if err != nil {
+		return "", err
+	}
+	m := reRustToolchainChannel.FindStringSubmatch(string(raw))
+	if m == nil || strings.TrimSpace(m[1]) == "" {
+		return "", errors.New("rust-toolchain.toml is missing channel")
+	}
+	return strings.TrimSpace(m[1]), nil
 }
 
 func prepare(root, version string) error {
@@ -1312,7 +1331,11 @@ func prepare(root, version string) error {
 	if err := writeOutput("pnpm_version", strings.TrimPrefix(pkgMeta.PackageManager, "pnpm@")); err != nil {
 		return err
 	}
-	if err := writeOutput("rust_version", "1.88.0"); err != nil {
+	rustVersion, err := readRustVersion(filepath.Join(root, filepath.FromSlash(ClientDir)))
+	if err != nil {
+		return err
+	}
+	if err := writeOutput("rust_version", rustVersion); err != nil {
 		return err
 	}
 	fmt.Printf("Prepared pinned SFW %s for %s; certificate secrets are required.\n", appSource[:12], version)
@@ -1755,7 +1778,7 @@ func verify(root string) error {
 		daemon:        daemon,
 		sharingModule: sharingModule,
 		installer:     installer,
-	}); err != nil {
+	}, state.Version); err != nil {
 		return err
 	}
 	installerHash, err := executil.SHA256File(installer)
@@ -1798,7 +1821,7 @@ func verify(root string) error {
 	return nil
 }
 
-func verifyWithDaemonTrustPolicy(root string, paths packagedPaths) error {
+func verifyWithDaemonTrustPolicy(root string, paths packagedPaths, expectedVersion string) error {
 	fixture := filepath.Join(root, "experimental", "boxdd", "baidu_packaging_ci_test.go")
 	if _, err := os.Stat(fixture); err == nil {
 		return errors.New("Temporary package verification fixture already exists.")
@@ -1813,6 +1836,7 @@ import (
   "os"
   "strings"
   "testing"
+  "github.com/sagernet/sing-box/common/badversion"
   "golang.org/x/sys/windows"
 )
 func TestBaiduPackagedSignatures(t *testing.T) {
@@ -1834,6 +1858,9 @@ func TestBaiduPackagedSignatures(t *testing.T) {
   identity, err := windowsExecutableIdentity(os.Getenv("BAIDU_CI_INSTALLER"))
   if err != nil { t.Fatal(err) }
   if identity.productName != updateProductName { t.Fatal("installer product identity does not match the daemon updater") }
+  if !badversion.IsValid(identity.version) || identity.version != os.Getenv("BAIDU_CI_VERSION") {
+    t.Fatalf("installer file version %q does not match expected %q", identity.version, os.Getenv("BAIDU_CI_VERSION"))
+  }
   if err := validateNSISExecutable(os.Getenv("BAIDU_CI_INSTALLER")); err != nil { t.Fatal(err) }
 }
 `
@@ -1873,6 +1900,7 @@ func TestBaiduPackagedSignatures(t *testing.T) {
 		"BAIDU_CI_DAEMON":      paths.daemon,
 		"BAIDU_CI_MODULE":      paths.sharingModule,
 		"BAIDU_CI_INSTALLER":   paths.installer,
+		"BAIDU_CI_VERSION":     expectedVersion,
 		"GOTOOLCHAIN":          clientMeta.GoVersion,
 	}
 	_, err = runCmd(root, "go", []string{

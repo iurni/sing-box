@@ -194,6 +194,9 @@ jobs:
           BAIDU_ANDROID_KEY_PASSWORD: ${{ secrets.BAIDU_ANDROID_KEY_PASSWORD }}
           BAIDU_ANDROID_CERT_SHA256: ${{ vars.BAIDU_ANDROID_CERT_SHA256 }}
         run: go -C tools run ./cmd/baiductl android build
+      - name: Remove temporary Android signing keystore
+        if: always()
+        run: rm -f dist/baidu-android-work/client/app/release.keystore
       - name: Upload only the checked APK and provenance
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

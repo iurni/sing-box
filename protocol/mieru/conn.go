@@ -297,9 +297,10 @@ func doStandardHandshake(ctx context.Context, conn net.Conn, reqBytes []byte) er
 	stop := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
+	stopped := false
 	defer func() {
-		if stop() {
-			_ = conn.SetDeadline(time.Time{})
+		if !stopped {
+			stop()
 		}
 	}()
 	if err := conn.SetDeadline(deadline); err != nil {
@@ -318,6 +319,14 @@ func doStandardHandshake(ctx context.Context, conn net.Conn, reqBytes []byte) er
 		}
 		return fmt.Errorf("failed to read socks5 connection response from the server: %w", err)
 	}
+	stopped = true
+	if !stop() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return context.Canceled
+	}
+	_ = conn.SetDeadline(time.Time{})
 	return nil
 }
 
@@ -523,6 +532,56 @@ func writeSocks5SuccessResponse(w io.Writer) error {
 	return err
 }
 
+// readSocks5AddrPort strictly parses a SOCKS5 address+port from r, always
+// consuming the 2-byte port on FQDN addresses and rejecting empty domains.
+func readSocks5AddrPort(r io.Reader) (M.Socksaddr, error) {
+	var atyp [1]byte
+	if _, err := io.ReadFull(r, atyp[:]); err != nil {
+		return M.Socksaddr{}, err
+	}
+	switch atyp[0] {
+	case mieruconstant.Socks5IPv4Address:
+		var b [6]byte
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return M.Socksaddr{}, err
+		}
+		return M.Socksaddr{
+			Addr: netip.AddrFrom4([4]byte(b[:4])),
+			Port: binary.BigEndian.Uint16(b[4:6]),
+		}, nil
+	case mieruconstant.Socks5IPv6Address:
+		var b [18]byte
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return M.Socksaddr{}, err
+		}
+		return M.Socksaddr{
+			Addr: netip.AddrFrom16([16]byte(b[:16])).Unmap(),
+			Port: binary.BigEndian.Uint16(b[16:18]),
+		}, nil
+	case mieruconstant.Socks5FQDNAddress:
+		var lenBuf [1]byte
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			return M.Socksaddr{}, err
+		}
+		fqdnLen := int(lenBuf[0])
+		var b [257]byte
+		if _, err := io.ReadFull(r, b[:fqdnLen+2]); err != nil {
+			return M.Socksaddr{}, err
+		}
+		if fqdnLen == 0 {
+			return M.Socksaddr{}, errors.New("empty socks5 domain name")
+		}
+		port := binary.BigEndian.Uint16(b[fqdnLen : fqdnLen+2])
+		dest := M.ParseSocksaddrHostPort(string(b[:fqdnLen]), port).Unwrap()
+		if !dest.IsValid() {
+			return M.Socksaddr{}, errors.New("invalid socks5 destination")
+		}
+		return dest, nil
+	default:
+		return M.Socksaddr{}, fmt.Errorf("unsupported socks5 address type: %d", atyp[0])
+	}
+}
+
 // readSocks5Request reads a SOCKS5 CONNECT or UDP ASSOCIATE request from an
 // inbound mieru session and returns the command and unwrapped destination.
 func readSocks5Request(r io.Reader) (command byte, destination M.Socksaddr, err error) {
@@ -534,18 +593,48 @@ func readSocks5Request(r io.Reader) (command byte, destination M.Socksaddr, err 
 		return 0, M.Socksaddr{}, fmt.Errorf("invalid socks5 version: %d", header[0])
 	}
 	command = header[1]
-	destination, err = M.SocksaddrSerializer.ReadAddrPort(r)
+	destination, err = readSocks5AddrPort(r)
 	if err != nil {
 		return 0, M.Socksaddr{}, err
 	}
-	return command, destination.Unwrap(), nil
+	return command, destination, nil
 }
 
-func encodeSocks5UDPFrameHeader(header *buf.Buffer, frameLen int, destination M.Socksaddr) error {
-	var prefix [mieruFrameHeaderLen + mieruSocks5HeaderLen]byte
-	prefix[0] = mieruPacketPrefix
-	binary.BigEndian.PutUint16(prefix[1:3], uint16(frameLen))
-	// prefix[3..5] = 0x00 0x00 0x00 (SOCKS5 UDP RSV + FRAG)
-	common.Must1(header.Write(prefix[:]))
-	return M.SocksaddrSerializer.WriteAddrPort(header, destination)
+func socks5AddrPortLen(destination M.Socksaddr) int {
+	if destination.IsIPv4() {
+		return 1 + 4 + 2
+	}
+	if destination.IsIPv6() {
+		return 1 + 16 + 2
+	}
+	return 1 + 1 + len(destination.Fqdn) + 2
+}
+
+// writeSocks5UDPFrameHeader encodes the 3-byte mieru UDP frame header, 3-byte
+// SOCKS5 UDP header, and destination address+port directly into dst without
+// heap allocations.
+func writeSocks5UDPFrameHeader(dst []byte, frameLen int, destination M.Socksaddr) {
+	dst[0] = mieruPacketPrefix
+	binary.BigEndian.PutUint16(dst[1:3], uint16(frameLen))
+	dst[3] = 0x00
+	dst[4] = 0x00
+	dst[5] = 0x00
+	if destination.IsIPv4() {
+		dst[6] = mieruconstant.Socks5IPv4Address
+		a4 := destination.Addr.As4()
+		copy(dst[7:11], a4[:])
+		binary.BigEndian.PutUint16(dst[11:13], destination.Port)
+		return
+	}
+	if destination.IsIPv6() {
+		dst[6] = mieruconstant.Socks5IPv6Address
+		a16 := destination.Addr.As16()
+		copy(dst[7:23], a16[:])
+		binary.BigEndian.PutUint16(dst[23:25], destination.Port)
+		return
+	}
+	dst[6] = mieruconstant.Socks5FQDNAddress
+	dst[7] = byte(len(destination.Fqdn))
+	copy(dst[8:8+len(destination.Fqdn)], destination.Fqdn)
+	binary.BigEndian.PutUint16(dst[8+len(destination.Fqdn):10+len(destination.Fqdn)], destination.Port)
 }

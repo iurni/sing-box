@@ -372,6 +372,10 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if !o.allowNetwork(N.NetworkUDP) {
 			return nil, os.ErrInvalid
 		}
+		destination = destination.Unwrap()
+		if !destination.IsValid() {
+			return nil, E.New("invalid destination")
+		}
 		o.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
 		sessionConn, earlyReq, err := o.openSession(ctx, mieruconstant.Socks5UDPAssociateCmd, destination)
 		if err != nil {
@@ -434,7 +438,8 @@ func (r *mieruResolver) LookupIP(ctx context.Context, network, host string) ([]n
 	default:
 		return nil, net.UnknownNetworkError(network)
 	}
-	addresses, err := r.router.Lookup(ctx, host, options)
+	lookupCtx := log.ContextWithOverrideLevel(adapter.ContextForMultiplexSession(ctx), log.LevelDebug)
+	addresses, err := r.router.Lookup(lookupCtx, host, options)
 	if err != nil {
 		return nil, err
 	}

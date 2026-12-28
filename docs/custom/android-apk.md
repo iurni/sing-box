@@ -3,15 +3,17 @@
 The Android release is an installable **SFA Baidu** APK for **arm64-v8a**, with
 Android 7.0 (API 24) or later required. It uses the official Android client commit
 pinned by the core repository's `clients/android` submodule. Its `libbox.aar` is
-built from the same custom core commit as the release, including `type: "baidu"`.
+built from the same custom core commit as the release, including `type: "baidu"`,
+`type: "mieru"`, `type: "tsubasa"`, and remote profile `age` decryption.
 
-The application ID is `io.github.iurni.singbox.baidu`. It can coexist with the
-official `io.nekohasekai.sfa` application and has separate profiles and settings.
-Its updater checks stable releases of `iurni/sing-box`, chooses the arm64-v8a APK,
-and compares the version code recorded in the release notes. It never downloads
-an official SagerNet APK as an update to the custom application. Older fork APKs
-require the removed `SFA-version-metadata.json` asset and must be updated once by
-manually installing a newer APK signed with the same fork key.
+The application ID is `io.github.iurni.singbox.baidu` (including launcher
+shortcuts). It can coexist with the official `io.nekohasekai.sfa` application
+and has separate profiles and settings. Its updater exposes only the fork's
+GitHub Releases source (`iurni/sing-box`), chooses the arm64-v8a APK, and
+compares the version code recorded in the release notes. It never downloads an
+official SagerNet or F-Droid APK as an update to the custom application. Older
+fork APKs require the removed `SFA-version-metadata.json` asset and must be
+updated once by manually installing a newer APK signed with the same fork key.
 
 Import a complete sing-box JSON profile, or paste it into the local profile
 editor. Import and editor validation use the bundled custom `Libbox.checkConfig`;

@@ -1,5 +1,6 @@
 param([Parameter(Mandatory = $true)][string]$InstallerPath)
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Run the install smoke test on a fresh GitHub-hosted Windows runner.'
@@ -78,8 +79,12 @@ $uninstaller = @(Get-ChildItem -LiteralPath $installDirectory -File -Filter 'Uni
 if ($uninstaller.Count -ne 1) { throw 'Expected one installed Windows uninstaller.' }
 # Copy it out so normal uninstall can remove the installed copy immediately.
 $uninstallPath = Join-Path $env:RUNNER_TEMP 'baidu-install-smoke-uninstall.exe'
-Copy-Item -LiteralPath $uninstaller[0].FullName -Destination $uninstallPath
-Invoke-Installer $uninstallPath "/S /allusers _?=$installDirectory"
+Copy-Item -LiteralPath $uninstaller[0].FullName -Destination $uninstallPath -Force
+try {
+    Invoke-Installer $uninstallPath "/S /allusers _?=$installDirectory"
+} finally {
+    Remove-Item -LiteralPath $uninstallPath -Force -ErrorAction SilentlyContinue
+}
 if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
     throw 'Uninstall left the Baidu daemon service registered.'
 }

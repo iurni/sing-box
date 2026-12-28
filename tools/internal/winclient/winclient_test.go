@@ -76,6 +76,8 @@ func TestPinnedSFWPreparation(t *testing.T) {
 	mustContain("experimental/boxdd/peer_windows.go", "authenticodeSigner")
 	mustContain("clients/desktop/src/main/worker.ts", "sing-box-baidu-worker.")
 	mustContain("clients/desktop/src/main/index.ts", `"sing-box-baidu:"`)
+	mustContain("clients/desktop/src/main/index.ts", `parsed.protocol !== "sing-box-baidu:" && parsed.protocol !== "sing-box:"`)
+	mustContain("clients/desktop/src/main/index.ts", `argument.startsWith("sing-box-baidu://")`)
 	mustContain("clients/desktop/src/main/installationLayout.ts", `SOFTWARE\iurni\sing-box-baidu`)
 	mustContain("clients/desktop/build/installer.nsh", `Software\iurni\sing-box-baidu`)
 	mustNotContain("clients/desktop/build/installer.nsh", `$APPDATA\sing-box"`)
@@ -321,9 +323,10 @@ func TestPEValidation(t *testing.T) {
 func TestValidateCustomOutbounds(t *testing.T) {
 	baidu := "github.com/sagernet/sing-box/protocol/baidu.NewOutbound"
 	mieru := "github.com/sagernet/sing-box/protocol/mieru.NewOutbound"
+	mieruIn := "github.com/sagernet/sing-box/protocol/mieru.NewInbound"
 	tsubasaOut := "github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound"
 	tsubasaIn := "github.com/sagernet/sing-box/protocol/tsubasa.NewInbound"
-	all := []byte(baidu + "\x00" + mieru + "\x00" + tsubasaOut + "\x00" + tsubasaIn)
+	all := []byte(baidu + "\x00" + mieru + "\x00" + mieruIn + "\x00" + tsubasaOut + "\x00" + tsubasaIn)
 	if err := ValidateCustomOutbounds(all); err != nil {
 		t.Fatalf("expected valid daemon symbols, got %v", err)
 	}
@@ -336,8 +339,15 @@ func TestValidateCustomOutbounds(t *testing.T) {
 	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru)); err == nil || !strings.Contains(err.Error(), "missing the tsubasa outbound") {
 		t.Fatalf("expected missing tsubasa outbound error, got %v", err)
 	}
-	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru + "\x00" + tsubasaOut)); err == nil || !strings.Contains(err.Error(), "missing the tsubasa inbound") {
+	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru + "\x00" + tsubasaOut + "\x00" + tsubasaIn)); err == nil || !strings.Contains(err.Error(), "missing the mieru inbound") {
+		t.Fatalf("expected missing mieru inbound error, got %v", err)
+	}
+	if err := ValidateCustomOutbounds([]byte(baidu + "\x00" + mieru + "\x00" + mieruIn + "\x00" + tsubasaOut)); err == nil || !strings.Contains(err.Error(), "missing the tsubasa inbound") {
 		t.Fatalf("expected missing tsubasa inbound error, got %v", err)
+	}
+	rustVersion, err := readRustVersion(filepath.Join(repoRoot(t), filepath.FromSlash(ClientDir)))
+	if err != nil || rustVersion == "" {
+		t.Fatalf("readRustVersion = (%q, %v), want non-empty version", rustVersion, err)
 	}
 }
 

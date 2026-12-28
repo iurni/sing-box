@@ -37,12 +37,13 @@ password, or `clients/desktop/signing.local.json` to Git.
 ## Build and verification
 
 Use a Windows runner with Visual Studio C++ build tools / Windows SDK (as provided
-by GitHub `windows-latest`) and Rust 1.88.0 with the
-`x86_64-pc-windows-msvc` target. Initialize the pinned desktop and dashboard
-submodules first. `prepare` reads the required Go, Node, and pnpm versions from
-the client metadata, exports them through `GITHUB_OUTPUT`, and applies checked
-fork identity patches only in the build checkout. For the initial 1.14.3 client
-these are Go 1.26.8, Node 26.7.0, and pnpm 11.13.0.
+by GitHub `windows-latest`) and the Rust toolchain declared in
+`clients/desktop/rust-toolchain.toml` with the `x86_64-pc-windows-msvc` target.
+Initialize the pinned desktop and dashboard submodules first. `prepare` reads the
+required Go, Node, pnpm, and Rust versions from the client metadata, exports them
+through `GITHUB_OUTPUT`, and applies checked fork identity patches only in the
+build checkout. For the initial 1.14.3 client these are Go 1.26.8, Node 26.7.0,
+and pnpm 11.13.0.
 
 ```powershell
 git submodule update --init --recursive clients/desktop

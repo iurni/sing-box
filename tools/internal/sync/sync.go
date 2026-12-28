@@ -371,11 +371,37 @@ func expectedStableMerge(cwd, base, previousCommit, releaseCommit string) (strin
 	if err != nil {
 		return "", err
 	}
-	result, err := executil.Git(cwd, "merge-tree", "--write-tree", synthetic, releaseCommit)
+	result, err := executil.Git(cwd, "merge-tree", "--write-tree", "--no-messages", synthetic, releaseCommit)
 	if err != nil || !gitObjectHashPattern.MatchString(result) {
 		return "", errors.New("Stable merge has conflicts; review manually before syncing.")
 	}
 	return result, nil
+}
+
+func fetchReleaseTagMetadata(cwd, tag string) (ReleaseMeta, error) {
+	args := []string{
+		"api", fmt.Sprintf("repos/%s/releases/tags/%s", OfficialRepository, tag),
+		"--jq", "{tag_name,draft,prerelease}",
+	}
+	for attempt := range 3 {
+		res := executil.RunExec(cwd, "gh", args, nil, 60*time.Second)
+		if res.Err == nil && res.ExitCode == 0 {
+			var rel ReleaseMeta
+			if err := json.Unmarshal([]byte(res.Stdout), &rel); err != nil {
+				return ReleaseMeta{}, err
+			}
+			return rel, nil
+		}
+		if !transientReleaseError(res) || attempt == 2 {
+			errMsg := res.Stderr
+			if res.Err != nil {
+				errMsg += res.Err.Error()
+			}
+			return ReleaseMeta{}, fmt.Errorf("GitHub release tag query failed (%d).\n%s", res.ExitCode, errMsg)
+		}
+		time.Sleep(time.Duration(1<<attempt) * time.Second)
+	}
+	return ReleaseMeta{}, errors.New("GitHub release tag query failed.")
 }
 
 // PrepareOptions configures Prepare.
@@ -444,15 +470,8 @@ func Prepare(opts PrepareOptions) (PrepareResult, error) {
 		if _, err := StableParts(tag); err != nil {
 			return PrepareResult{}, err
 		}
-		out, err := executil.Run(cwd, "gh", []string{
-			"api", fmt.Sprintf("repos/%s/releases/tags/%s", OfficialRepository, tag),
-			"--jq", "{tag_name,draft,prerelease}",
-		}, nil, false)
+		rel, err := fetchReleaseTagMetadata(cwd, tag)
 		if err != nil {
-			return PrepareResult{}, err
-		}
-		var rel ReleaseMeta
-		if err := json.Unmarshal([]byte(out), &rel); err != nil {
 			return PrepareResult{}, err
 		}
 		if rel.TagName != tag || rel.Draft || rel.Prerelease {

@@ -63,7 +63,7 @@ func TestGatewayCooldownDistinguishesCallerCancellation(t *testing.T) {
 			}
 			result := make(chan error, 1)
 			go func() {
-				_, err := out.dialGateway(parent)
+				_, _, err := out.dialGateway(parent)
 				result <- err
 			}()
 			<-started

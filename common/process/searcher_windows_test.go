@@ -146,6 +146,25 @@ func TestFetchTablePooledGrowthRetry(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("fetch calls = %d, want 2", calls)
 	}
+
+	// Persistent ERROR_INSUFFICIENT_BUFFER with size=0 must terminate instead of looping until OOM.
+	stuckCalls := 0
+	if _, _, err := fetchTablePooled(
+		"MockStuckTable",
+		func(buf *byte, size *uint32) error {
+			stuckCalls++
+			*size = 0
+			return windows.ERROR_INSUFFICIENT_BUFFER
+		},
+		func(table []byte) (uint32, bool) {
+			return 0, false
+		},
+	); err == nil {
+		t.Fatal("expected error for stuck ERROR_INSUFFICIENT_BUFFER")
+	}
+	if stuckCalls != maxTableFetchAttempts {
+		t.Fatalf("stuckCalls = %d, want %d", stuckCalls, maxTableFetchAttempts)
+	}
 }
 
 func TestPIDPathCacheLifecycleAndConcurrency(t *testing.T) {

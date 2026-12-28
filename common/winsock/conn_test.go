@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -313,5 +314,49 @@ func TestOverlappedUDPConnWaiterAndCopy(t *testing.T) {
 	defer emptyPacket.Release()
 	if emptyPacket.Len() != 0 || emptyFrom != wantFrom {
 		t.Fatalf("empty datagram = (len=%d, from=%v), want (0, %v)", emptyPacket.Len(), emptyFrom, wantFrom)
+	}
+}
+
+func TestOverlappedSyscallConnPreservesSyscallAndZeroByteUDP(t *testing.T) {
+	dstConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstConn.Close()
+
+	udpConn, err := net.DialUDP("udp4", nil, dstConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	wrapped := wrapConn(udpConn)
+	sc, ok := wrapped.(syscall.Conn)
+	if !ok {
+		t.Fatalf("wrapConn(*net.UDPConn) (%T) lost syscall.Conn", wrapped)
+	}
+	if _, err := sc.SyscallConn(); err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+
+	waiter, ok := bufio.CreateReadWaiter(wrapped)
+	if !ok {
+		t.Fatal("CreateReadWaiter returned false")
+	}
+	waiter.InitializeReadWaiter(N.ReadWaitOptions{})
+
+	if err := udpConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dstConn.WriteToUDP(nil, udpConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	buffer, err := waiter.WaitReadBuffer()
+	if err != nil {
+		t.Fatalf("0-byte connected UDP WaitReadBuffer: %v", err)
+	}
+	defer buffer.Release()
+	if buffer.Len() != 0 {
+		t.Fatalf("buffer.Len() = %d, want 0", buffer.Len())
 	}
 }

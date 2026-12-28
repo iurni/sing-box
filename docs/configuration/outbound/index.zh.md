@@ -33,6 +33,8 @@
 | `hysteria2`    | [Hysteria2](./hysteria2/)       |
 | `anytls`       | [AnyTLS](./anytls/)             |
 | `mieru`        | [mieru](./mieru/)               |
+| `baidu`        | [Baidu](./baidu/)               |
+| `tsubasa`      | [Tsubasa](./tsubasa/)           |
 | `snell`        | [Snell](./snell/)               |
 | `tor`          | [Tor](./tor/)                   |
 | `ssh`          | [SSH](./ssh/)                   |

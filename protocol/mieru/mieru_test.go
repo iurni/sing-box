@@ -2672,3 +2672,148 @@ func BenchmarkMieruPacketConnReadPacket(b *testing.B) {
 		buffer.Release()
 	}
 }
+
+type wrappedTimeoutConn struct {
+	net.Conn
+}
+
+func (c *wrappedTimeoutConn) Read([]byte) (int, error) {
+	return 0, E.Cause(os.ErrDeadlineExceeded, "wrapped detour read")
+}
+
+type wrappedTimeoutPacketConn struct {
+	net.PacketConn
+}
+
+func (c *wrappedTimeoutPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, E.Cause(os.ErrDeadlineExceeded, "wrapped detour udp read")
+}
+
+func TestMieruAuditRegressions(t *testing.T) {
+	t.Run("empty_fqdn_socks5_request_consumes_port_and_rejects", func(t *testing.T) {
+		raw := bytes.NewReader([]byte{
+			mieruconstant.Socks5Version,
+			mieruconstant.Socks5UDPAssociateCmd,
+			0x00,
+			mieruconstant.Socks5FQDNAddress,
+			0x00,       // len=0
+			0x12, 0x34, // port bytes must still be consumed
+			0xaa, // trailing byte belongs to next frame
+		})
+		if _, _, err := readSocks5Request(raw); err == nil {
+			t.Fatal("expected error for empty FQDN in SOCKS5 request")
+		}
+		if raw.Len() != 1 {
+			t.Fatalf("remaining bytes = %d, want 1 (port bytes not consumed)", raw.Len())
+		}
+	})
+
+	t.Run("empty_fqdn_udp_header_rejected", func(t *testing.T) {
+		b := buf.NewSize(32)
+		defer b.Release()
+		_, _ = b.Write([]byte{0x00, 0x00, 0x00, mieruconstant.Socks5FQDNAddress, 0x00, 0x00, 0x35, 'h', 'i'})
+		if _, err := parseMieruSocks5UDPHeader(b); err == nil {
+			t.Fatal("expected error for empty FQDN in SOCKS5 UDP header")
+		}
+	})
+
+	t.Run("wrapped_detour_timeout_normalized_for_mieru_stderror", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		buffered := newMieruBufferedConn(&wrappedTimeoutConn{Conn: c1})
+		_, err := buffered.Read(make([]byte, 8))
+		if !mierustderror.IsTimeout(err) {
+			t.Fatalf("mieruBufferedConn Read err = %v (%T), want mierustderror.IsTimeout == true", err, err)
+		}
+
+		ap := netip.MustParseAddrPort("127.0.0.1:9000")
+		wrappedUDP := newMieruUDPClientPacketConn(&wrappedTimeoutPacketConn{}, ap, ap)
+		_, _, err = wrappedUDP.ReadFrom(make([]byte, 8))
+		if !mierustderror.IsTimeout(err) {
+			t.Fatalf("mieruUDPClientPacketConn ReadFrom err = %v (%T), want mierustderror.IsTimeout == true", err, err)
+		}
+	})
+
+	t.Run("native_tcp_set_deadline_expired_prevents_rearm_race", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		buffered := newMieruBufferedConn(c1)
+		// Simulate StreamUnderlay.Close() calling SetDeadline(now) right before
+		// readOneSegment() resets SetReadDeadline(future) and calls Read().
+		if err := buffered.SetDeadline(time.Now()); err != nil {
+			t.Fatalf("SetDeadline(now): %v", err)
+		}
+		if err := buffered.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+			t.Fatalf("SetReadDeadline(future): %v", err)
+		}
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := buffered.Read(make([]byte, 1))
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Read after expired SetDeadline = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Read re-armed and blocked after expired SetDeadline")
+		}
+	})
+
+	t.Run("future_deadline_fires_on_deadline_less_detour", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		detourConn := &unsupportedDeadlineConn{Conn: c1, deadlineErr: os.ErrInvalid}
+		buffered := newMieruBufferedConn(detourConn)
+		defer buffered.Close()
+
+		if err := buffered.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		start := time.Now()
+		_, err := buffered.Read(make([]byte, 8))
+		if !mierustderror.IsTimeout(err) {
+			t.Fatalf("Read err = %v, want timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("future deadline on deadline-less detour took %v", elapsed)
+		}
+	})
+
+	t.Run("doStandardHandshake_rejects_canceled_ctx", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := encodeSocks5Request(mieruconstant.Socks5ConnectCmd, M.ParseSocksaddr("127.0.0.1:80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			buf := make([]byte, len(req))
+			_, _ = io.ReadFull(c2, buf)
+			_ = writeSocks5SuccessResponse(c2)
+		}()
+		cancel()
+		if err := doStandardHandshake(ctx, c1, req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("doStandardHandshake(canceled) = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("dial_context_udp_rejects_invalid_destination", func(t *testing.T) {
+		out := &Outbound{
+			network: []string{N.NetworkTCP, N.NetworkUDP},
+		}
+		if _, err := out.DialContext(context.Background(), N.NetworkUDP, M.Socksaddr{}); err == nil {
+			t.Fatal("expected DialContext UDP to reject invalid destination")
+		}
+	})
+}

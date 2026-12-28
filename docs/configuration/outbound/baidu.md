@@ -70,9 +70,10 @@ Optional array of gateway addresses, for example:
 
 This replaces `server` / `server_port` when nonempty. A missing port defaults to
 443. Entries are trimmed and validated. The pool rotates between connections;
-a TCP dial failure puts that gateway into a 30-second cooldown. If all gateways
-are cooling down, they can still be attempted. CONNECT rejection does not mark
-the gateway as offline.
+a TCP dial failure or CONNECT transport/5xx failure puts that gateway into a
+30-second cooldown. If all gateways are cooling down, they can still be attempted.
+Target rejections (HTTP 403/503) do not mark the gateway as offline, and network
+interface changes clear gateway cooldowns and cached fallback hosts.
 
 The generated JSON schema is permissive like other upstream outbounds; required
 credentials and gateway addresses are validated when loading the configuration.

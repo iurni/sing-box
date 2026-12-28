@@ -360,7 +360,7 @@ func TestValidateNativeCore(t *testing.T) {
 	header := make([]byte, 64)
 	copy(header, []byte{0x7f, 0x45, 0x4c, 0x46, 2, 1})
 	binary.LittleEndian.PutUint16(header[18:20], 183)
-	native := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound\x00github.com/sagernet/sing-box/protocol/tsubasa.NewInbound\x00v1.14.3-baidu.1234")...)
+	native := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00github.com/sagernet/sing-box/protocol/mieru.NewInbound\x00github.com/sagernet/sing-box/protocol/tsubasa.NewOutbound\x00github.com/sagernet/sing-box/protocol/tsubasa.NewInbound\x00v1.14.3-baidu.1234")...)
 	if err := ValidateNativeCore(native, "1.14.3-baidu.1234"); err != nil {
 		t.Fatalf("expected valid native core, got %v", err)
 	}
@@ -376,12 +376,50 @@ func TestValidateNativeCore(t *testing.T) {
 		t.Fatalf("expected version error, got %v", err)
 	}
 	withoutMieru := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00v1.14.3-baidu.1234")...)
-	if err := ValidateNativeCore(withoutMieru, "1.14.3-baidu.1234"); err == nil || !strings.Contains(err.Error(), "mieru outbound") {
+	if err := ValidateNativeCore(withoutMieru, "1.14.3-baidu.1234"); err == nil || !strings.Contains(err.Error(), "mieru protocol") {
 		t.Fatalf("expected mieru error, got %v", err)
 	}
-	withoutTsubasa := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00v1.14.3-baidu.1234")...)
+	withoutMieruIn := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00v1.14.3-baidu.1234")...)
+	if err := ValidateNativeCore(withoutMieruIn, "1.14.3-baidu.1234"); err == nil || !strings.Contains(err.Error(), "mieru protocol") {
+		t.Fatalf("expected mieru inbound error, got %v", err)
+	}
+	withoutTsubasa := append(append([]byte{}, header...), []byte("github.com/sagernet/sing-box/protocol/baidu\x00github.com/sagernet/sing-box/protocol/mieru.NewOutbound\x00github.com/sagernet/sing-box/protocol/mieru.NewInbound\x00v1.14.3-baidu.1234")...)
 	if err := ValidateNativeCore(withoutTsubasa, "1.14.3-baidu.1234"); err == nil || !strings.Contains(err.Error(), "tsubasa protocol") {
 		t.Fatalf("expected tsubasa error, got %v", err)
+	}
+}
+
+func TestOverlayShortcutsAndVendorUpdateSources(t *testing.T) {
+	shortcutsPath := filepath.Join(repoRoot(t), "clients", "android", "app", "src", "main", "res", "xml", "shortcuts.xml")
+	rawShortcuts, err := os.ReadFile(shortcutsPath)
+	if err != nil {
+		t.Fatalf("read shortcuts.xml: %v", err)
+	}
+	patchedShortcuts, err := OverlayShortcuts(string(rawShortcuts))
+	if err != nil {
+		t.Fatalf("OverlayShortcuts: %v", err)
+	}
+	if !strings.Contains(patchedShortcuts, `android:targetPackage="`+AppID+`"`) {
+		t.Fatalf("shortcuts.xml missing AppID targetPackage: %s", patchedShortcuts)
+	}
+	if strings.Contains(patchedShortcuts, `android:targetPackage="io.nekohasekai.sfa"`) {
+		t.Fatal("shortcuts.xml still references official package")
+	}
+
+	vendorPath := filepath.Join(repoRoot(t), "clients", "android", "app", "src", "other", "java", "io", "nekohasekai", "sfa", "vendor", "Vendor.kt")
+	rawVendor, err := os.ReadFile(vendorPath)
+	if err != nil {
+		t.Fatalf("read Vendor.kt: %v", err)
+	}
+	patchedVendor, err := OverlayVendorUpdateSources(string(rawVendor))
+	if err != nil {
+		t.Fatalf("OverlayVendorUpdateSources: %v", err)
+	}
+	if !strings.Contains(patchedVendor, "override val updateSources = listOf(UpdateSource.GITHUB)") {
+		t.Fatal("Vendor.kt missing GitHub-only updateSources")
+	}
+	if strings.Contains(patchedVendor, "checkFDroidUpdate(") {
+		t.Fatal("Vendor.kt still invokes checkFDroidUpdate")
 	}
 }
 

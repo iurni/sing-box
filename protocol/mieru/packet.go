@@ -19,6 +19,8 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
 )
 
 const (
@@ -37,6 +39,17 @@ func isUnsupportedDeadlineErr(err error) bool {
 	return errors.Is(err, os.ErrInvalid) || errors.Is(err, errors.ErrUnsupported)
 }
 
+func deadlineToUnixNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	ns := t.UnixNano()
+	if ns == 0 {
+		return 1
+	}
+	return ns
+}
+
 type readerFunc func(p []byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) {
@@ -50,9 +63,12 @@ func (f readerFunc) Read(p []byte) (int, error) {
 // segment, causing excessive tiny WSARecv syscalls and timer churn on Windows.
 type mieruBufferedConn struct {
 	net.Conn
-	reader *bufio.Reader
+	readConn     net.Conn
+	needDeadline bool
+	reader       *bufio.Reader
 
-	immediateTimeout atomic.Bool
+	dead             atomic.Bool
+	deadlineUnixNano atomic.Int64
 	deadlineMu       sync.Mutex
 	reading          bool
 	pendingDeadline  time.Time
@@ -61,13 +77,25 @@ type mieruBufferedConn struct {
 }
 
 func newMieruBufferedConn(conn net.Conn) net.Conn {
-	c := &mieruBufferedConn{Conn: conn}
+	needDeadline := deadline.NeedAdditionalReadDeadline(conn)
+	readConn := conn
+	if needDeadline {
+		readConn = deadline.NewConn(conn)
+	}
+	c := &mieruBufferedConn{
+		Conn:         conn,
+		readConn:     readConn,
+		needDeadline: needDeadline,
+	}
 	c.reader = bufio.NewReaderSize(readerFunc(c.rawRead), mieruStreamReadBufferSize)
 	return c
 }
 
 func (c *mieruBufferedConn) Read(p []byte) (int, error) {
-	if c.immediateTimeout.Load() {
+	if c.dead.Load() {
+		return 0, net.ErrClosed
+	}
+	if dl := c.deadlineUnixNano.Load(); dl != 0 && time.Now().UnixNano() >= dl {
 		return 0, os.ErrDeadlineExceeded
 	}
 	return c.reader.Read(p)
@@ -75,43 +103,65 @@ func (c *mieruBufferedConn) Read(p []byte) (int, error) {
 
 func (c *mieruBufferedConn) rawRead(p []byte) (int, error) {
 	c.deadlineMu.Lock()
-	if c.immediateTimeout.Load() {
+	if c.dead.Load() {
+		c.deadlineMu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if dl := c.deadlineUnixNano.Load(); dl != 0 && time.Now().UnixNano() >= dl {
 		c.deadlineMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
 	if !c.hasApplied || !c.pendingDeadline.Equal(c.appliedDeadline) {
 		dl := c.pendingDeadline
-		if err := c.Conn.SetReadDeadline(dl); err != nil {
+		if err := c.readConn.SetReadDeadline(dl); err != nil {
 			// Match upstream mieru's common.SetReadTimeout: detours without
-			// read-deadline support (ws/grpc/h2/ssh) and pre-handshake TFO
-			// slowOpenConn return os.ErrInvalid / errors.ErrUnsupported.
+			// read-deadline support (ws/grpc/h2/ssh) return os.ErrInvalid /
+			// errors.ErrUnsupported. Lazily wrap in deadline.NewConn so future
+			// deadlines (such as drainAfterError) still fire cleanly.
 			if !isUnsupportedDeadlineErr(err) {
 				c.deadlineMu.Unlock()
 				return 0, err
+			}
+			if c.readConn == c.Conn {
+				c.readConn = deadline.NewConn(c.Conn)
+				c.needDeadline = true
+				_ = c.readConn.SetReadDeadline(dl)
+				c.appliedDeadline = dl
+				c.hasApplied = true
 			}
 		} else {
 			c.appliedDeadline = dl
 			c.hasApplied = true
 		}
 	}
+	readConn := c.readConn
 	c.reading = true
 	c.deadlineMu.Unlock()
 
-	n, err := c.Conn.Read(p)
+	n, err := readConn.Read(p)
 
 	c.deadlineMu.Lock()
 	c.reading = false
 	c.deadlineMu.Unlock()
+	if err != nil && E.IsTimeout(err) {
+		// Upstream mieru's stderror.IsTimeout uses direct err.(net.Error)
+		// without errors.As; normalize wrapped detour timeout errors.
+		return n, os.ErrDeadlineExceeded
+	}
 	return n, err
 }
 
 func (c *mieruBufferedConn) SetReadDeadline(t time.Time) error {
 	expired := !t.IsZero() && !t.After(time.Now())
 	c.deadlineMu.Lock()
-	c.immediateTimeout.Store(expired)
+	if c.dead.Load() {
+		c.deadlineMu.Unlock()
+		return nil
+	}
+	c.deadlineUnixNano.Store(deadlineToUnixNano(t))
 	c.pendingDeadline = t
 	if c.reading || expired {
-		err := c.Conn.SetReadDeadline(t)
+		err := c.readConn.SetReadDeadline(t)
 		if err == nil {
 			c.appliedDeadline = t
 			c.hasApplied = true
@@ -128,24 +178,37 @@ func (c *mieruBufferedConn) SetReadDeadline(t time.Time) error {
 func (c *mieruBufferedConn) SetDeadline(t time.Time) error {
 	expired := !t.IsZero() && !t.After(time.Now())
 	c.deadlineMu.Lock()
-	c.immediateTimeout.Store(expired)
+	if expired {
+		// Upstream mieru's StreamUnderlay.Close() calls SetDeadline(time.Now())
+		// before waiting on session goroutines. Mark the wrapper dead so a
+		// racing readOneSegment() cannot clear or re-arm a 60-120s read timeout
+		// before t.done closes.
+		c.dead.Store(true)
+	}
+	c.deadlineUnixNano.Store(deadlineToUnixNano(t))
 	c.pendingDeadline = t
 	err := c.Conn.SetDeadline(t)
 	unsupported := false
 	if err == nil {
+		if c.readConn != c.Conn {
+			_ = c.readConn.SetReadDeadline(t)
+		}
 		c.appliedDeadline = t
 		c.hasApplied = true
 	} else if isUnsupportedDeadlineErr(err) {
+		if c.readConn != c.Conn {
+			_ = c.readConn.SetReadDeadline(t)
+		}
 		unsupported = true
 		err = nil
 	}
+	needClose := expired && (unsupported || c.needDeadline || deadline.NeedAdditionalReadDeadline(c.Conn))
 	c.deadlineMu.Unlock()
-	if expired && (unsupported || deadline.NeedAdditionalReadDeadline(c.Conn)) {
-		// Upstream mieru's StreamUnderlay.Close() only calls SetDeadline(time.Now())
-		// to wake RunEventLoop before RunEventLoop defers Close(). For detours whose
-		// SetDeadline cannot interrupt an in-flight or upcoming Read (ws/grpc/h2/ssh/
-		// mieru, or pre-handshake TFO slowOpenConn), close the underlay connection
-		// directly so RunEventLoop does not leak even if Close races with readOneSegment.
+	if needClose {
+		// For detours whose SetDeadline cannot interrupt an in-flight or
+		// upcoming Read (ws/grpc/h2/ssh/mieru, or pre-handshake TFO
+		// slowOpenConn), close the underlay connection directly so RunEventLoop
+		// does not leak even if Close races with readOneSegment.
 		_ = c.Conn.Close()
 	}
 	return err
@@ -185,6 +248,9 @@ func newMieruUDPClientPacketConn(conn net.PacketConn, expected, actual netip.Add
 func (c *mieruUDPClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if err != nil {
+		if E.IsTimeout(err) {
+			return n, addr, os.ErrDeadlineExceeded
+		}
 		return n, addr, err
 	}
 	if addr == nil {
@@ -470,22 +536,61 @@ func copyParsedMieruUDPPayload(dst, src *buf.Buffer) (M.Socksaddr, error) {
 }
 
 func parseMieruSocks5UDPHeader(buffer *buf.Buffer) (M.Socksaddr, error) {
-	if buffer.Len() < mieruSocks5HeaderLen+1 {
-		return M.Socksaddr{}, fmt.Errorf("packet size %d is too short to hold UDP associate header", buffer.Len())
+	b := buffer.Bytes()
+	if len(b) < mieruSocks5HeaderLen+1 {
+		return M.Socksaddr{}, fmt.Errorf("packet size %d is too short to hold UDP associate header", len(b))
 	}
-	header := buffer.Bytes()[:mieruSocks5HeaderLen]
-	if header[0] != 0x00 || header[1] != 0x00 {
+	if b[0] != 0x00 || b[1] != 0x00 {
 		return M.Socksaddr{}, E.New("invalid UDP header")
 	}
-	if header[2] != 0x00 {
+	if b[2] != 0x00 {
 		return M.Socksaddr{}, E.New("UDP fragment is not supported")
 	}
-	buffer.Advance(mieruSocks5HeaderLen)
-	destination, err := M.SocksaddrSerializer.ReadAddrPort(buffer)
-	if err != nil {
-		return M.Socksaddr{}, err
+	switch b[3] {
+	case mieruconstant.Socks5IPv4Address:
+		const headerLen = mieruSocks5HeaderLen + 1 + 4 + 2
+		if len(b) < headerLen {
+			return M.Socksaddr{}, io.ErrUnexpectedEOF
+		}
+		dest := M.Socksaddr{
+			Addr: netip.AddrFrom4([4]byte(b[4:8])),
+			Port: binary.BigEndian.Uint16(b[8:10]),
+		}
+		buffer.Advance(headerLen)
+		return dest, nil
+	case mieruconstant.Socks5IPv6Address:
+		const headerLen = mieruSocks5HeaderLen + 1 + 16 + 2
+		if len(b) < headerLen {
+			return M.Socksaddr{}, io.ErrUnexpectedEOF
+		}
+		dest := M.Socksaddr{
+			Addr: netip.AddrFrom16([16]byte(b[4:20])).Unmap(),
+			Port: binary.BigEndian.Uint16(b[20:22]),
+		}
+		buffer.Advance(headerLen)
+		return dest, nil
+	case mieruconstant.Socks5FQDNAddress:
+		if len(b) < mieruSocks5HeaderLen+2 {
+			return M.Socksaddr{}, io.ErrUnexpectedEOF
+		}
+		fqdnLen := int(b[4])
+		headerLen := mieruSocks5HeaderLen + 2 + fqdnLen + 2
+		if len(b) < headerLen {
+			return M.Socksaddr{}, io.ErrUnexpectedEOF
+		}
+		if fqdnLen == 0 {
+			return M.Socksaddr{}, E.New("empty socks5 UDP domain name")
+		}
+		port := binary.BigEndian.Uint16(b[5+fqdnLen : headerLen])
+		dest := M.ParseSocksaddrHostPort(string(b[5:5+fqdnLen]), port).Unwrap()
+		if !dest.IsValid() {
+			return M.Socksaddr{}, E.New("invalid socks5 UDP destination")
+		}
+		buffer.Advance(headerLen)
+		return dest, nil
+	default:
+		return M.Socksaddr{}, fmt.Errorf("unsupported socks5 UDP address type: %d", b[3])
 	}
-	return destination.Unwrap(), nil
 }
 
 func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
@@ -498,7 +603,7 @@ func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 		buffer.Release()
 		return fmt.Errorf("destination domain name exceeds 255 bytes")
 	}
-	socksHeaderLen := mieruSocks5HeaderLen + M.SocksaddrSerializer.AddrPortLen(destination)
+	socksHeaderLen := mieruSocks5HeaderLen + socks5AddrPortLen(destination)
 	frameLen := socksHeaderLen + buffer.Len()
 	if frameLen > mieruMaxFrameLen {
 		buffer.Release()
@@ -511,13 +616,11 @@ func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 		if !c.reqSent.Load() {
 			totalFront := len(c.earlyReq) + frameFrontLen
 			buffer = N.ReadWaitOptions{FrontHeadroom: totalFront, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
-			header := buf.With(buffer.ExtendHeader(totalFront))
-			common.Must1(header.Write(c.earlyReq))
-			err := encodeSocks5UDPFrameHeader(header, frameLen, destination)
-			if err == nil {
-				common.Must(buffer.WriteByte(mieruPacketSuffix))
-				_, err = c.Conn.Write(buffer.Bytes())
-			}
+			header := buffer.ExtendHeader(totalFront)
+			copy(header, c.earlyReq)
+			writeSocks5UDPFrameHeader(header[len(c.earlyReq):], frameLen, destination)
+			common.Must(buffer.WriteByte(mieruPacketSuffix))
+			_, err := c.Conn.Write(buffer.Bytes())
 			buffer.Release()
 			c.reqErr = err
 			c.reqSent.Store(true)
@@ -538,10 +641,7 @@ func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 	buffer = N.ReadWaitOptions{FrontHeadroom: frameFrontLen, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
 	defer buffer.Release()
 
-	header := buf.With(buffer.ExtendHeader(frameFrontLen))
-	if err := encodeSocks5UDPFrameHeader(header, frameLen, destination); err != nil {
-		return err
-	}
+	writeSocks5UDPFrameHeader(buffer.ExtendHeader(frameFrontLen), frameLen, destination)
 	common.Must(buffer.WriteByte(mieruPacketSuffix))
 	_, err := c.Conn.Write(buffer.Bytes())
 	return err
@@ -573,7 +673,7 @@ func (c *mieruPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	if destination.IsDomain() && len(destination.Fqdn) > 255 {
 		return 0, fmt.Errorf("destination domain name exceeds 255 bytes")
 	}
-	socksHeaderLen := mieruSocks5HeaderLen + M.SocksaddrSerializer.AddrPortLen(destination)
+	socksHeaderLen := mieruSocks5HeaderLen + socks5AddrPortLen(destination)
 	frameLen := socksHeaderLen + len(p)
 	if frameLen > mieruMaxFrameLen {
 		return 0, fmt.Errorf("packet length %d is larger than maximum length %d", frameLen, mieruMaxFrameLen)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -222,5 +223,44 @@ func TestHTTPClientAgeDecryption(t *testing.T) {
 	plainContent, err := respPlain.GetContent()
 	if err != nil || plainContent.Value != plaintext {
 		t.Fatalf("got %v, %v", plainContent, err)
+	}
+
+	// UTF-8 BOM on Age secret key works, and malformed keys never echo secret material in errors.
+	bomKey := "\uFEFF" + identity.String()
+	if err := ValidateAgeSecretKey(bomKey); err != nil {
+		t.Fatalf("ValidateAgeSecretKey with UTF-8 BOM failed: %v", err)
+	}
+	leakedNeedle := "SENSITIVE-SECRET-PAYLOAD-12345"
+	if err := ValidateAgeSecretKey("XAGE-SECRET-KEY-" + leakedNeedle); err == nil {
+		t.Fatal("expected invalid key error")
+	} else if strings.Contains(err.Error(), leakedNeedle) {
+		t.Fatalf("error leaked raw secret key material: %v", err)
+	}
+	if err := ValidateAgeSecretKey("AGE-SECRET-KEY-1" + leakedNeedle); err == nil {
+		t.Fatal("expected malformed bech32 key error")
+	} else if strings.Contains(err.Error(), leakedNeedle) {
+		t.Fatalf("malformed identity error leaked raw secret key material: %v", err)
+	}
+
+	// WriteTo and WriteToWithProgress honor SetAgeSecretKey.
+	outPath := t.TempDir() + "/profile.json"
+	reqWrite := client.NewRequest()
+	if err := reqWrite.SetURL(server.URL + "/encrypted"); err != nil {
+		t.Fatal(err)
+	}
+	reqWrite.SetAgeSecretKey(bomKey)
+	respWrite, err := reqWrite.Execute()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := respWrite.WriteTo(outPath); err != nil {
+		t.Fatalf("WriteTo with Age key failed: %v", err)
+	}
+	written, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(written) != plaintext {
+		t.Fatalf("WriteTo content = %q, want %q", string(written), plaintext)
 	}
 }

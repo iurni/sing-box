@@ -673,3 +673,116 @@ func TestCONNECTZeroCopyUnwrapping(t *testing.T) {
 		}
 	})
 }
+
+type customDeadlineConn struct {
+	net.Conn
+	deadlineErr error
+	ignoreSet   bool
+}
+
+func (c *customDeadlineConn) SetDeadline(t time.Time) error {
+	if c.ignoreSet {
+		return nil
+	}
+	if c.deadlineErr != nil {
+		return c.deadlineErr
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func TestRejectsIPv6ZoneInjection(t *testing.T) {
+	injected := M.ParseSocksaddrHostPort("::1%x HTTP/1.1\r\nX-Injected: 1\r\n\r\n", 443)
+	if validAddress(injected) {
+		t.Fatalf("expected IPv6 zone injection destination to be rejected: %q", injected.String())
+	}
+	if validAddress(M.ParseSocksaddrHostPort("fe80::1%eth0", 443)) {
+		t.Fatal("expected IPv6 link-local zone address to be rejected in CONNECT authority")
+	}
+	if _, err := parseGateway("[::1%eth0]:443"); err == nil {
+		t.Fatal("expected parseGateway to reject IPv6 zone address")
+	}
+	gateway := mockGateway(t, func(conn net.Conn, request string) {
+		t.Error("gateway must not be contacted for IPv6 zone destination")
+	})
+	client := newTestOutbound(t, gateway, nil)
+	if _, err := client.DialContext(context.Background(), "tcp", injected); err == nil {
+		t.Fatal("DialContext accepted IPv6 zone injection destination")
+	}
+}
+
+func TestConnectSupportsDeadlineLessAndTFODetours(t *testing.T) {
+	t.Run("err_invalid_deadline_succeeds", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		go func() {
+			buf := make([]byte, 512)
+			_, _ = c2.Read(buf)
+			_, _ = io.WriteString(c2, "HTTP/1.1 200 OK\r\n\r\n")
+		}()
+		conn, err := connect(context.Background(), &customDeadlineConn{Conn: c1, deadlineErr: os.ErrInvalid}, M.ParseSocksaddr("example.test:443"), "gateway:443", "baiduboxapp", "secret", time.Second)
+		if err != nil {
+			t.Fatalf("connect with os.ErrInvalid SetDeadline failed: %v", err)
+		}
+		_ = conn.Close()
+	})
+
+	t.Run("ignored_deadline_times_out_at_connect_timeout", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		go func() {
+			buf := make([]byte, 512)
+			_, _ = c2.Read(buf)
+			// Stall without sending CONNECT reply.
+			time.Sleep(2 * time.Second)
+		}()
+		start := time.Now()
+		_, err := connect(context.Background(), &customDeadlineConn{Conn: c1, ignoreSet: true}, M.ParseSocksaddr("example.test:443"), "gateway:443", "baiduboxapp", "secret", 100*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("handshake took too long to time out: %v", elapsed)
+		}
+	})
+}
+
+func TestConnectFailureCooldownAndInterfaceUpdated(t *testing.T) {
+	var stalledCalls atomic.Int32
+	stalled := mockGateway(t, func(conn net.Conn, request string) {
+		stalledCalls.Add(1)
+		// Accept TCP then immediately close (EOF) before CONNECT response.
+		_ = conn.Close()
+	})
+	var healthyCalls atomic.Int32
+	healthy := mockGateway(t, func(conn net.Conn, request string) {
+		healthyCalls.Add(1)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+	})
+
+	client := newTestOutbound(t, healthy, func(options *option.BaiduOutboundOptions) {
+		options.DestAddrs = []string{stalled.String(), healthy.String()}
+		options.ConnectTimeout = badoption.Duration(200 * time.Millisecond)
+	})
+	client.fallbackTTL = time.Minute
+	client.rememberFallback("blocked.test:443")
+
+	conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.test:443"))
+	if err != nil {
+		t.Fatalf("expected failover to healthy gateway after EOF, got %v", err)
+	}
+	_ = conn.Close()
+	if stalledCalls.Load() != 1 || healthyCalls.Load() != 1 {
+		t.Fatalf("calls stalled=%d healthy=%d, want 1, 1", stalledCalls.Load(), healthyCalls.Load())
+	}
+	if client.gateways[0].failedAt.IsZero() {
+		t.Fatal("expected stalled gateway to enter cooldown after CONNECT EOF")
+	}
+
+	client.InterfaceUpdated(context.Background())
+	if !client.gateways[0].failedAt.IsZero() {
+		t.Fatal("InterfaceUpdated did not clear gateway cooldown")
+	}
+	if client.useFallback("blocked.test:443") {
+		t.Fatal("InterfaceUpdated did not clear remembered fallback hosts")
+	}
+}

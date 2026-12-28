@@ -45,7 +45,10 @@ func RunExec(cwd, program string, args []string, extraEnv map[string]string, tim
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	code := 0
-	if err != nil {
+	if ctx.Err() != nil {
+		code = -1
+		err = ctx.Err()
+	} else if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			code = exitErr.ExitCode()

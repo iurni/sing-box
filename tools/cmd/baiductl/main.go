@@ -40,7 +40,7 @@ Commands:
   pipeline  Export/import candidates and collect/verify release receipts
   build     Run core test suites, loopback E2E, and package 3 CLI targets
   e2e       Run standalone loopback E2E suites (baidu | mieru | tsubasa)
-  release   Stage public GitHub Release assets with SHA256SUMS
+  release   Stage verified public GitHub Release assets
   android   Read Android requirements or build/sign/verify the arm64-v8a APK
   windows   Prepare, build, or verify the signed Windows SFW installer`
 }

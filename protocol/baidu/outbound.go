@@ -148,6 +148,17 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+
+func (h *Outbound) InterfaceUpdated(_ context.Context) {
+	h.access.Lock()
+	for i := range h.gateways {
+		h.gateways[i].failedAt = time.Time{}
+	}
+	clear(h.fallbackHosts)
+	h.access.Unlock()
+}
+
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, os.ErrInvalid
@@ -167,7 +178,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		conn, err := h.dialGateway(ctx)
+		conn, gwIndex, err := h.dialGateway(ctx)
 		if err != nil {
 			lastErr = err
 			break
@@ -187,6 +198,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			}
 			break
 		}
+		h.markGatewayFailed(gwIndex)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -206,7 +218,15 @@ func (h *Outbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, e
 	return nil, os.ErrInvalid
 }
 
-func (h *Outbound) dialGateway(ctx context.Context) (net.Conn, error) {
+func (h *Outbound) markGatewayFailed(index int) {
+	h.access.Lock()
+	if index >= 0 && index < len(h.gateways) {
+		h.gateways[index].failedAt = h.now()
+	}
+	h.access.Unlock()
+}
+
+func (h *Outbound) dialGateway(ctx context.Context) (net.Conn, int, error) {
 	var lastErr error
 	for range h.gateways {
 		index, address := h.pickGateway()
@@ -214,7 +234,7 @@ func (h *Outbound) dialGateway(ctx context.Context) (net.Conn, error) {
 		conn, err := h.dialer.DialContext(dialCtx, N.NetworkTCP, address)
 		cancel()
 		if err == nil {
-			return conn, nil
+			return conn, index, nil
 		}
 		lastErr = err
 		h.access.Lock()
@@ -222,15 +242,15 @@ func (h *Outbound) dialGateway(ctx context.Context) (net.Conn, error) {
 		// The dial's own timeout still counts as a failure when the parent is live.
 		if parentErr := ctx.Err(); parentErr != nil {
 			h.access.Unlock()
-			return nil, parentErr
+			return nil, -1, parentErr
 		}
 		h.gateways[index].failedAt = h.now()
 		h.access.Unlock()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, -1, ctx.Err()
 		}
 	}
-	return nil, E.Cause(lastErr, "dial baidu gateway")
+	return nil, -1, E.Cause(lastErr, "dial baidu gateway")
 }
 
 func (h *Outbound) pickGateway() (int, M.Socksaddr) {
@@ -338,11 +358,19 @@ func validAddress(address M.Socksaddr) bool {
 	if !address.IsValid() || address.Port == 0 {
 		return false
 	}
+	if address.IsIP() && address.Addr.Zone() != "" {
+		return false
+	}
 	if address.IsDomain() {
 		for _, c := range address.Fqdn {
 			if c <= ' ' || c == 127 || strings.ContainsRune("/\\:#?@[]", c) {
 				return false
 			}
+		}
+	}
+	for _, c := range address.String() {
+		if c <= ' ' || c == 127 {
+			return false
 		}
 	}
 	return true

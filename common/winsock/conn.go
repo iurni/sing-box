@@ -48,8 +48,8 @@ func wrapConn(conn net.Conn) net.Conn {
 	if _, isCreator := conn.(N.ReadWaitCreator); isCreator {
 		return conn
 	}
-	if _, isSyscall := conn.(syscall.Conn); isSyscall {
-		return &overlappedSyscallConn{Conn: conn}
+	if sc, isSyscall := conn.(syscall.Conn); isSyscall {
+		return &overlappedSyscallConn{Conn: conn, syscallConn: sc}
 	}
 	return conn
 }
@@ -76,6 +76,7 @@ func (c *overlappedTCPConn) WriterReplaceable() bool {
 
 var (
 	_ net.Conn                    = (*overlappedSyscallConn)(nil)
+	_ syscall.Conn                = (*overlappedSyscallConn)(nil)
 	_ N.ReadWaitCreator           = (*overlappedSyscallConn)(nil)
 	_ N.VectorisedReadWaitCreator = (*overlappedSyscallConn)(nil)
 	_ common.WithUpstream         = (*overlappedSyscallConn)(nil)
@@ -85,10 +86,16 @@ var (
 
 type overlappedSyscallConn struct {
 	net.Conn
+	syscallConn syscall.Conn
+}
+
+func (c *overlappedSyscallConn) SyscallConn() (syscall.RawConn, error) {
+	return c.syscallConn.SyscallConn()
 }
 
 func (c *overlappedSyscallConn) CreateReadWaiter() (N.ReadWaiter, bool) {
-	return &overlappedReadWaiter{reader: c.Conn}, true
+	_, isUDP := c.Conn.LocalAddr().(*net.UDPAddr)
+	return &overlappedReadWaiter{reader: c.Conn, allowEmpty: isUDP}, true
 }
 
 func (c *overlappedSyscallConn) CreateVectorisedReadWaiter() (N.VectorisedReadWaiter, bool) {
@@ -111,6 +118,7 @@ var _ N.ReadWaiter = (*overlappedReadWaiter)(nil)
 
 type overlappedReadWaiter struct {
 	reader     io.Reader
+	allowEmpty bool
 	options    N.ReadWaitOptions
 	pendingErr error
 }
@@ -129,7 +137,7 @@ func (w *overlappedReadWaiter) WaitReadBuffer() (*buf.Buffer, error) {
 	buffer := w.options.NewBuffer()
 	for range maxConsecutiveEmptyReads {
 		n, err := w.reader.Read(buffer.FreeBytes())
-		if n > 0 {
+		if n > 0 || (w.allowEmpty && err == nil) {
 			buffer.Truncate(n)
 			w.options.PostReturn(buffer)
 			if err != nil {

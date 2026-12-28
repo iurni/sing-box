@@ -12,12 +12,17 @@ import (
 )
 
 const (
-	ageBinaryHeader     = "age-encryption.org/v1\n"
-	maxAgePlaintextSize = 64 * 1024 * 1024
+	ageBinaryHeader      = "age-encryption.org/v1\n"
+	maxAgePlaintextSize  = 64 * 1024 * 1024
+	maxAgeCiphertextSize = 128 * 1024 * 1024
 )
 
 func trimUTF8BOM(data []byte) []byte {
 	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+}
+
+func trimUTF8BOMString(s string) string {
+	return strings.TrimPrefix(s, "\uFEFF")
 }
 
 func isArmoredAge(data []byte) bool {
@@ -40,18 +45,21 @@ func IsAgeEncrypted(content []byte) bool {
 }
 
 func parseAgeIdentities(secretKey string) ([]age.Identity, error) {
-	normalized := strings.ReplaceAll(secretKey, "\r\n", "\n")
+	normalized := strings.ReplaceAll(trimUTF8BOMString(secretKey), "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 	var cleaned strings.Builder
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		trimmed := strings.TrimSpace(trimUTF8BOMString(line))
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if strings.HasPrefix(strings.ToUpper(trimmed), "AGE-SECRET-KEY-") {
-			trimmed = strings.ToUpper(trimmed)
+		upper := strings.ToUpper(trimmed)
+		if !strings.HasPrefix(upper, "AGE-SECRET-KEY-1") && !strings.HasPrefix(upper, "AGE-SECRET-KEY-PQ-1") {
+			// Never echo raw key lines in errors because filippo.io/age's
+			// ParseIdentities quotes unknown identity lines verbatim.
+			return nil, E.New("invalid Age secret key: expected AGE-SECRET-KEY-1... or AGE-SECRET-KEY-PQ-1...")
 		}
-		cleaned.WriteString(trimmed)
+		cleaned.WriteString(upper)
 		cleaned.WriteByte('\n')
 	}
 	if cleaned.Len() == 0 {
@@ -59,7 +67,7 @@ func parseAgeIdentities(secretKey string) ([]age.Identity, error) {
 	}
 	identities, err := age.ParseIdentities(strings.NewReader(cleaned.String()))
 	if err != nil {
-		return nil, E.Cause(err, "invalid Age secret key")
+		return nil, E.New("invalid Age secret key: malformed identity encoding")
 	}
 	return identities, nil
 }
@@ -74,7 +82,7 @@ func ValidateAgeSecretKey(secretKey string) error {
 // DecryptAge decrypts an ASCII-armored or binary age-encrypted payload using
 // one or more X25519 or MLKEM768-X25519 identities.
 func DecryptAge(content []byte, secretKey string) ([]byte, error) {
-	trimmedKey := strings.TrimSpace(secretKey)
+	trimmedKey := strings.TrimSpace(trimUTF8BOMString(secretKey))
 	armored := isArmoredAge(content)
 	binary := !armored && isBinaryAge(content)
 	if trimmedKey == "" {

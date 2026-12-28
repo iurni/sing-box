@@ -22,7 +22,9 @@ const (
 	initialProcessPathBufLen = 512
 	initialTableBufSize      = 64 * 1024
 	maxPooledTableBufSize    = 4 * 1024 * 1024
-	pidPathCacheTTL          = time.Second
+	maxTableBufSize          = 64 * 1024 * 1024
+	maxTableFetchAttempts    = 8
+	pidPathCacheTTL          = 200 * time.Millisecond
 	pidPathCacheMaxEntries   = 512
 
 	offsetOfMibTcpTableOwnerPid  = unsafe.Offsetof(winiphlpapi.MibTcpTableOwnerPid{}.Table)
@@ -222,7 +224,7 @@ func fetchTablePooled(
 			ipTableBufPool.Put(bufPtr)
 		}
 	}()
-	for {
+	for range maxTableFetchAttempts {
 		if len(buf) == 0 {
 			buf = make([]byte, initialTableBufSize)
 		}
@@ -230,13 +232,19 @@ func fetchTablePooled(
 		err := fetch(&buf[0], &size)
 		if err != nil {
 			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
-				needed := int(size)
+				needed := uint64(size)
 				// Add headroom so concurrent socket creation does not force another retry.
 				nextCap := needed + needed/4 + 4096
-				if nextCap <= len(buf) {
-					nextCap = len(buf) * 2
+				if nextCap <= uint64(len(buf)) {
+					nextCap = uint64(len(buf)) * 2
 				}
-				buf = make([]byte, nextCap)
+				if nextCap > maxTableBufSize {
+					if needed > maxTableBufSize {
+						return 0, false, os.NewSyscallError(syscallName, err)
+					}
+					nextCap = maxTableBufSize
+				}
+				buf = make([]byte, int(nextCap))
 				continue
 			}
 			return 0, false, os.NewSyscallError(syscallName, err)
@@ -244,9 +252,11 @@ func fetchTablePooled(
 		pid, found := scan(buf)
 		return pid, found, nil
 	}
+	return 0, false, os.NewSyscallError(syscallName, windows.ERROR_INSUFFICIENT_BUFFER)
 }
 
 func findPidPooled(network string, source netip.AddrPort) (uint32, error) {
+	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 	var (
 		pid   uint32
 		found bool

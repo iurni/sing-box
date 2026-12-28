@@ -31,7 +31,11 @@ icon: material/new-box
       "relay.example.com:15300"
     ],
     "transport": "udp",
-    "obfs": true
+    "obfs": true,
+    "obfs_prefix": "none",
+    "look": "",
+    "look_name": "",
+    "two_keys": false
   },
   "paths": 2,
   "mtu": 1452,
@@ -59,7 +63,7 @@ icon: material/new-box
   "hop": "15m",
   "udp_timeout": "2m",
 
-  ... // 标准拨号字段（含 detour；detour 仅支持 transport="udp"）
+  ... // 标准拨号字段（含 detour；detour 仅支持 transport="udp"，connect_timeout 默认 15s）
 }
 ```
 
@@ -77,6 +81,10 @@ icon: material/new-box
 
 与服务端一致的预共享密码（PSK）。
 
+#### network
+
+启用的网络协议，可选 `tcp` 或 `udp`；留空时默认同时启用 TCP 与 UDP。
+
 #### transport
 
 底层传输模式：`udp`（默认）、`faketcp` 或 `auto`。
@@ -90,15 +98,20 @@ icon: material/new-box
 
 #### look / look_name / two_keys
 
-浏览器握手伪装：`look` 可选 `quic`（UDP 下伪装为 HTTP/3 握手与短包头）或 `tls`（仅 `faketcp`）；`look_name` 指定伪装 SNI；`two_keys` 表示服务端支持新版浏览器双密钥 Hello。
+浏览器握手伪装：`look` 可选 `quic`（UDP 下伪装为 HTTP/3 握手与短包头）或 `tls`（仅 `faketcp`）；`look_name` 指定伪装 SNI（启用 `look` 时**必填**）；`two_keys` 表示服务端支持新版浏览器双密钥 Hello。与 `obfs` 互斥。
 
 #### also
 
-附加路径地址列表（支持 `IP`、`[IPv6]`、`host:port`），与 `paths` 配合进行多路径探优。
+附加路径地址列表（支持 `IP`、`[IPv6]`、纯域名或 `host:port`），与 `paths` 配合进行多路径探优。
 
 #### via
 
 通过 `tsubasa-middle` 中继链转发端到端会话；若只需经普通代理出站前置，也可直接使用 sing-box 标准 `detour` 字段（`transport: "udp"`）。
+
+- `password`：中继节点预共享密码（必填）。
+- `servers`：中继服务器列表（`host:port`）；留空时沿用主 `server`/`servers`。
+- `transport`：中继底层传输（`udp` / `faketcp` / `auto`）；使用 `detour` 时也必须为 `udp`。
+- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`：中继段混淆与伪装参数（启用 `via.look` 时 `via.look_name` **必填**，且与 `via.obfs` 互斥）。
 
 #### paths
 
@@ -110,11 +123,28 @@ icon: material/new-box
 
 #### fec
 
-前向纠错配置，默认开启（`enabled: true`、`harq: true`、`residual_target: 0.001`）。
+前向纠错配置，默认开启（`enabled: true`、`harq: true`、`residual_target: 0.001`）；同时支持 `max_gen`、`min_redundancy`、`max_redundancy`（`0` 使用默认值）。
 
-#### max_rate / stream_window / conn_window / stream_send_buffer
+#### cc / max_rate / no_tail_repair
 
-可选流控与内存上限调优：`max_rate` 为比特率字符串（如 `"100M"`、`"1G"`）；其余为字节数（`0` 使用默认值；Android / iOS 移动端默认自动收紧为 `conn_window=4 MiB`、`stream_window=2 MiB`、`stream_send_buffer=2 MiB` 以避免 VPN 内存超限）。
+- `cc`：是否启用拥塞控制与链路测量，默认 `false`。
+- `max_rate`：流限速比特率字符串（如 `"100M"`、`"1G"`）。
+- `no_tail_repair`：禁用尾包快速修复，默认 `false`。
+
+#### stream_window / conn_window / stream_send_buffer
+
+可选流控窗口与发送缓冲区字节上限（`0` 使用默认值；Android / iOS 移动端默认自动收紧为 `conn_window=4 MiB`、`stream_window=2 MiB`、`stream_send_buffer=2 MiB` 以避免 VPN 内存超限）。
+
+#### reorder / reorder_hold / reorder_depth
+
+乱序包重组配置：`reorder` 默认 `true`，`reorder_hold` 为等待时长（如 `"40ms"`，`0` 使用默认值），`reorder_depth` 为重排缓冲深度（`0` 使用默认值）。
+
+#### keepalive / hop / udp_timeout
+
+- `keepalive`：心跳保活间隔，默认 `15s`。
+- `hop`：多端口/源端口轮换周期（如 `"15m"`），`0` 关闭。
+- `udp_timeout`：UDP 会话空闲超时，默认 `2m`。
+- 标准拨号字段 `connect_timeout` 在 `tsubasa` 出站中默认 `15s`（用于控制会话建立超时）。
 
 #### 服务端兼容性
 
