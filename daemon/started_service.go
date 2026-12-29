@@ -741,9 +741,17 @@ func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (
 		go group.URLTestOutbounds(boxService.ctx, boxService.outboundManager, historyStorage, boxService.logFactory.Logger(), outbounds, "", 0, true)
 	} else {
 		go func() {
-			t, err := urltest.URLTest(boxService.ctx, "", outbound)
+			testStart := time.Now()
+			testCtx, cancel := context.WithTimeout(boxService.ctx, C.TCPTimeout)
+			defer cancel()
+			t, err := urltest.URLTest(testCtx, "", outbound)
+			if boxService.ctx.Err() != nil {
+				return
+			}
 			if err != nil {
-				historyStorage.DeleteURLTestHistory(outboundTag)
+				if existing := historyStorage.LoadURLTestHistory(outboundTag); existing == nil || existing.Time.Before(testStart) {
+					historyStorage.DeleteURLTestHistory(outboundTag)
+				}
 			} else {
 				historyStorage.StoreURLTestHistory(outboundTag, &adapter.URLTestHistory{
 					Time:  time.Now(),

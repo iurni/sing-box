@@ -1238,6 +1238,7 @@ func OverlayShortcuts(source string) (string, error) {
 }
 
 func OverlayVendorUpdateSources(source string) (string, error) {
+	source = strings.ReplaceAll(source, "\r\n", "\n")
 	const oldSources = `override val updateSources = listOf(UpdateSource.GITHUB, UpdateSource.FDROID)`
 	const newSources = `override val updateSources = listOf(UpdateSource.GITHUB)`
 	if strings.Count(source, oldSources) != 1 {
@@ -1253,9 +1254,572 @@ func OverlayVendorUpdateSources(source string) (string, error) {
 	if strings.Count(source, oldCheck) != 1 {
 		return "", errors.New("Upstream Android Vendor.kt checkUpdateAsync changed; update the build overlay.")
 	}
+	const oldImportAnchor = "import android.util.Log\n"
+	const newImportAnchor = "import android.content.pm.PackageManager\nimport android.os.Build\nimport android.util.Log\nimport androidx.core.content.pm.PackageInfoCompat\nimport java.io.File\n"
+	const oldDownloadAndInstall = `    override suspend fun downloadAndInstall(context: android.content.Context, downloadUrl: String) {
+        val cachedApk = UpdateState.cachedApkFile.value
+        val apkFile = if (cachedApk != null && cachedApk.exists() && cachedApk.length() > 0) {
+            cachedApk
+        } else {
+            ApkDownloader().use { it.download(downloadUrl) }
+        }
+        ApkInstaller.install(context, apkFile)
+    }`
+	const newDownloadAndInstall = `    private fun isValidCachedApk(context: android.content.Context, apkFile: File): Boolean {
+        if (!apkFile.exists() || apkFile.length() == 0L) {
+            return false
+        }
+        val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.PackageInfoFlags.of(0),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        } ?: return false
+        if (packageInfo.packageName != context.packageName) {
+            return false
+        }
+        val expectedVersionCode = UpdateState.updateInfo.value?.versionCode
+        if (expectedVersionCode != null && PackageInfoCompat.getLongVersionCode(packageInfo) != expectedVersionCode.toLong()) {
+            return false
+        }
+        return true
+    }
+
+    override suspend fun downloadAndInstall(context: android.content.Context, downloadUrl: String) {
+        val cachedApk = UpdateState.cachedApkFile.value
+        val apkFile = if (cachedApk != null && isValidCachedApk(context, cachedApk)) {
+            cachedApk
+        } else {
+            if (cachedApk != null) {
+                UpdateState.cachedApkFile.value = null
+                Settings.cachedApkPath = ""
+            }
+            if (downloadUrl.isBlank()) {
+                throw IllegalStateException("Update package is no longer cached; please retry update")
+            }
+            ApkDownloader().use { it.download(downloadUrl) }
+        }
+        ApkInstaller.install(context, apkFile)
+    }`
+	var err error
 	updated := strings.Replace(source, oldSources, newSources, 1)
 	updated = strings.Replace(updated, oldCheck, newCheck, 1)
+	if updated, err = replaceOnce(updated, oldImportAnchor, newImportAnchor, "Vendor.kt imports"); err != nil {
+		return "", err
+	}
+	if updated, err = replaceOnce(updated, oldDownloadAndInstall, newDownloadAndInstall, "Vendor.kt downloadAndInstall"); err != nil {
+		return "", err
+	}
 	return updated, nil
+}
+
+func OverlayUpdateState(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	var err error
+	if text, err = replaceOnce(
+		text,
+		"package io.nekohasekai.sfa.update\n\n",
+		"package io.nekohasekai.sfa.update\n\nimport android.content.Intent\n",
+		"UpdateState.kt imports",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		"    val cachedApkFile = mutableStateOf<File?>(null)\n",
+		"    val cachedApkFile = mutableStateOf<File?>(null)\n    val pendingInstallApk = mutableStateOf<File?>(null)\n    val pendingInstallAfterPermission = mutableStateOf(false)\n    val pendingConfirmIntent = mutableStateOf<Intent?>(null)\n",
+		"UpdateState.kt pending fields",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		`    fun setUpdate(info: UpdateInfo?) {
+        updateInfo.value = info
+        hasUpdate.value = info != null
+        saveToCache(info)
+    }`,
+		`    fun setUpdate(info: UpdateInfo?) {
+        if (info == null || updateInfo.value?.versionCode != info.versionCode) {
+            cachedApkFile.value = null
+            Settings.cachedApkPath = ""
+            pendingInstallApk.value = null
+            pendingInstallAfterPermission.value = false
+        }
+        updateInfo.value = info
+        hasUpdate.value = info != null
+        saveToCache(info)
+    }`,
+		"UpdateState.kt setUpdate",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		`        installStatus.value = InstallStatus.Idle
+        cachedApkFile.value = null
+        clearCache()`,
+		`        installStatus.value = InstallStatus.Idle
+        cachedApkFile.value = null
+        pendingInstallApk.value = null
+        pendingInstallAfterPermission.value = false
+        pendingConfirmIntent.value = null
+        clearCache()`,
+		"UpdateState.kt clear",
+	); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+func OverlayApkDownloader(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return replaceOnce(
+		text,
+		`    suspend fun download(url: String): File = withContext(Dispatchers.IO) {
+        val cacheDir = File(Application.application.cacheDir, "updates")
+        cacheDir.mkdirs()
+        val apkFile = File(cacheDir, "update.apk")
+
+        if (apkFile.exists()) apkFile.delete()
+
+        val request = client.newRequest()
+        request.setUserAgent(HTTPClient.userAgent)
+        request.setURL(url)
+
+        val response = request.execute()
+        response.writeToWithProgress(
+            apkFile.absolutePath,
+            object : HTTPResponseWriteToProgressHandler {
+                override fun update(progress: Long, total: Long) {
+                    UpdateState.downloadProgress.value =
+                        if (total > 0) progress.toFloat() / total.toFloat() else null
+                }
+            },
+        )
+
+        if (!apkFile.exists() || apkFile.length() == 0L) {
+            throw Exception("Download failed: empty file")
+        }
+
+        UpdateState.saveApkPath(apkFile)
+        apkFile
+    }`,
+		`    suspend fun download(url: String): File = withContext(Dispatchers.IO) {
+        val cacheDir = File(Application.application.cacheDir, "updates")
+        cacheDir.mkdirs()
+        val apkFile = File(cacheDir, "update.apk")
+        val tempFile = File(cacheDir, "update.apk.tmp")
+
+        UpdateState.downloadProgress.value = null
+        if (tempFile.exists()) tempFile.delete()
+
+        try {
+            val request = client.newRequest()
+            request.setUserAgent(HTTPClient.userAgent)
+            request.setURL(url)
+
+            val response = request.execute()
+            response.writeToWithProgress(
+                tempFile.absolutePath,
+                object : HTTPResponseWriteToProgressHandler {
+                    override fun update(progress: Long, total: Long) {
+                        UpdateState.downloadProgress.value =
+                            if (total > 0) progress.toFloat() / total.toFloat() else null
+                    }
+                },
+            )
+
+            if (!tempFile.exists() || tempFile.length() == 0L) {
+                throw Exception("Download failed: empty file")
+            }
+
+            if (apkFile.exists()) apkFile.delete()
+            if (!tempFile.renameTo(apkFile)) {
+                tempFile.copyTo(apkFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            UpdateState.saveApkPath(apkFile)
+            apkFile
+        } catch (e: Throwable) {
+            tempFile.delete()
+            throw e
+        }
+    }`,
+		"ApkDownloader.kt download",
+	)
+}
+
+func OverlaySystemPackageInstaller(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if strings.Count(text, "fun canSystemSilentInstall(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S") != 1 ||
+		strings.Count(text, "params.setRequireUserAction(AndroidPackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)") != 1 {
+		return "", errors.New("Upstream Android SystemPackageInstaller.kt changed; update the build overlay before releasing.")
+	}
+	return `package io.nekohasekai.sfa.vendor
+
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings as AndroidSettings
+import android.util.Log
+import androidx.core.content.FileProvider
+import io.nekohasekai.sfa.Application
+import io.nekohasekai.sfa.database.Settings
+import io.nekohasekai.sfa.update.UpdateState
+import io.nekohasekai.sfa.utils.AppLifecycleObserver
+import java.io.File
+import java.io.FileInputStream
+import android.content.pm.PackageInstaller as AndroidPackageInstaller
+
+object SystemPackageInstaller {
+    private const val TAG = "SystemPackageInstaller"
+
+    private tailrec fun Context.findActivity(): Activity? = when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }
+
+    fun canRequestPackageInstalls(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+
+    fun canSystemSilentInstall(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && canRequestPackageInstalls(Application.application)
+
+    fun install(context: Context, apkFile: File) {
+        val activity = context.findActivity()
+        val foregroundActivity = activity?.takeIf {
+            !it.isFinishing && !it.isDestroyed && AppLifecycleObserver.isForeground.value
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            if (foregroundActivity != null) {
+                UpdateState.pendingInstallApk.value = apkFile
+                UpdateState.pendingInstallAfterPermission.value = true
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Idle)
+                val intent = Intent(
+                    AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${foregroundActivity.packageName}"),
+                )
+                foregroundActivity.startActivity(intent)
+            } else if (activity != null) {
+                UpdateState.pendingInstallApk.value = apkFile
+                UpdateState.pendingInstallAfterPermission.value = false
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Idle)
+            } else {
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Failed("Install permission not granted"))
+            }
+            return
+        }
+
+        if (activity != null && !Settings.silentInstallEnabled) {
+            if (foregroundActivity == null) {
+                UpdateState.pendingInstallApk.value = apkFile
+                UpdateState.pendingInstallAfterPermission.value = false
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Idle)
+                return
+            }
+            if (launchInteractiveInstall(foregroundActivity, apkFile)) {
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Idle)
+                return
+            }
+        }
+
+        installWithSession(context, apkFile)
+    }
+
+    private fun launchInteractiveInstall(activity: Activity, apkFile: File): Boolean = try {
+        val apkUri = FileProvider.getUriForFile(activity, "${activity.packageName}.cache", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        activity.startActivity(intent)
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "Interactive ACTION_VIEW install failed, falling back to PackageInstaller session", e)
+        false
+    }
+
+    private fun installWithSession(context: Context, apkFile: File) {
+        UpdateState.setInstallStatus(UpdateState.InstallStatus.Installing)
+        val packageInstaller = context.packageManager.packageInstaller
+        val params = AndroidPackageInstaller.SessionParams(AndroidPackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(context.packageName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            params.setRequireUserAction(
+                if (Settings.silentInstallEnabled) {
+                    AndroidPackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                } else {
+                    AndroidPackageInstaller.SessionParams.USER_ACTION_REQUIRED
+                },
+            )
+        }
+
+        val sessionId = packageInstaller.createSession(params)
+        var committed = false
+        try {
+            packageInstaller.openSession(sessionId).use { session ->
+                session.openWrite("update.apk", 0, apkFile.length()).use { outputStream ->
+                    FileInputStream(apkFile).use { inputStream ->
+                        inputStream.copyTo(outputStream)
+                    }
+                    session.fsync(outputStream)
+                }
+
+                val intent = Intent(context, InstallResultReceiver::class.java).apply {
+                    action = InstallResultReceiver.ACTION_INSTALL_COMPLETE
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    sessionId,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                )
+
+                session.commit(pendingIntent.intentSender)
+                committed = true
+            }
+        } catch (e: Throwable) {
+            if (!committed) {
+                runCatching { packageInstaller.abandonSession(sessionId) }
+            }
+            Log.e(TAG, "PackageInstaller session failed", e)
+            UpdateState.setInstallStatus(UpdateState.InstallStatus.Failed(e.message ?: "Install session failed"))
+            throw e
+        }
+    }
+}
+`, nil
+}
+
+func OverlayInstallResultReceiver(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return replaceOnce(
+		text,
+		`                confirmIntent?.let {
+                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(it)
+                }`,
+		`                confirmIntent?.let {
+                    UpdateState.pendingConfirmIntent.value = it
+                }`,
+		"InstallResultReceiver.kt confirmation launch",
+	)
+}
+
+func OverlayApkInstaller(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	var err error
+	if text, err = replaceOnce(
+		text,
+		"import kotlinx.coroutines.delay\n",
+		"import android.util.Log\nimport kotlinx.coroutines.CancellationException\nimport kotlinx.coroutines.delay\nimport kotlinx.coroutines.withTimeoutOrNull\n",
+		"ApkInstaller.kt imports",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		`    suspend fun install(context: Context, apkFile: File, method: InstallMethod = getConfiguredMethod()) {
+        stopServiceIfRunning()
+        when (method) {`,
+		`    suspend fun install(context: Context, apkFile: File, method: InstallMethod = getConfiguredMethod()) {
+        if (method == InstallMethod.PACKAGE_INSTALLER && !SystemPackageInstaller.canRequestPackageInstalls(context)) {
+            SystemPackageInstaller.install(context, apkFile)
+            return
+        }
+        stopServiceIfRunning()
+        when (method) {`,
+		"ApkInstaller.kt permission pre-check",
+	); err != nil {
+		return "", err
+	}
+	return replaceOnce(
+		text,
+		"            InstallMethod.ROOT -> RootInstaller.install(apkFile)\n",
+		`            InstallMethod.ROOT -> {
+                val installed = try {
+                    withTimeoutOrNull(10_000L) {
+                        RootInstaller.install(apkFile)
+                        true
+                    } ?: false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("ApkInstaller", "Root install failed, falling back to PackageInstaller", e)
+                    false
+                }
+                if (!installed) {
+                    Log.w("ApkInstaller", "Root install timed out or failed, falling back to PackageInstaller")
+                    SystemPackageInstaller.install(context, apkFile)
+                }
+            }
+`,
+		"ApkInstaller.kt root install timeout fallback",
+	)
+}
+
+func OverlayMainActivity(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	var err error
+	if text, err = replaceOnce(
+		text,
+		"import io.nekohasekai.sfa.utils.RemoteControlManager\n",
+		"import io.nekohasekai.sfa.utils.AppLifecycleObserver\nimport io.nekohasekai.sfa.utils.RemoteControlManager\n",
+		"MainActivity.kt AppLifecycleObserver import",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		`                lifecycleScope.launch(Dispatchers.IO) {
+                    try {
+                        val updateInfo = Vendor.checkUpdateAsync()
+                        UpdateState.setUpdate(updateInfo)
+                    } catch (_: Exception) {
+                        UpdateState.setUpdate(null)
+                    }
+                }`,
+		`                lifecycleScope.launch(Dispatchers.IO) {
+                    try {
+                        val updateInfo = Vendor.checkUpdateAsync()
+                        UpdateState.setUpdate(updateInfo)
+                    } catch (e: Exception) {
+                        Log.w("MainActivity", "Startup update check failed; keeping cached update state", e)
+                    }
+                }`,
+		"MainActivity.kt keep cached update on error",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		`                            withContext(Dispatchers.IO) {
+                                Vendor.downloadAndInstall(
+                                    this@MainActivity,
+                                    updateInfo!!.downloadUrl,
+                                )
+                            }
+                            showDownloadDialog = false`,
+		`                            withContext(Dispatchers.IO) {
+                                Vendor.downloadAndInstall(
+                                    this@MainActivity,
+                                    updateInfo!!.downloadUrl,
+                                )
+                            }
+                            UpdateState.downloadProgress.value = null
+                            showDownloadDialog = false`,
+		"MainActivity.kt reset downloadProgress",
+	); err != nil {
+		return "", err
+	}
+	if text, err = replaceOnce(
+		text,
+		`                        Text(stringResource(if (downloadError != null) R.string.ok else android.R.string.cancel))
+                    }
+                },
+            )
+        }
+
+        val remoteServer by RemoteControlManager.remoteServer.collectAsState()`,
+		`                        Text(stringResource(if (downloadError != null) R.string.ok else android.R.string.cancel))
+                    }
+                },
+            )
+        }
+
+        val pendingConfirmIntent by UpdateState.pendingConfirmIntent
+        val isAppForeground by AppLifecycleObserver.isForeground.collectAsState()
+        LaunchedEffect(pendingConfirmIntent, isAppForeground) {
+            if (!isAppForeground) return@LaunchedEffect
+            val confirmIntent = pendingConfirmIntent ?: return@LaunchedEffect
+            UpdateState.pendingConfirmIntent.value = null
+            try {
+                startActivity(confirmIntent)
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to launch install confirmation", e)
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Failed(e.message ?: "Failed to launch installer"))
+            }
+        }
+
+        val installStatus by UpdateState.installStatus
+        val failedInstall = installStatus as? UpdateState.InstallStatus.Failed
+        if (failedInstall != null) {
+            AlertDialog(
+                onDismissRequest = { UpdateState.setInstallStatus(UpdateState.InstallStatus.Idle) },
+                title = { Text(stringResource(R.string.update)) },
+                text = { Text(failedInstall.error) },
+                confirmButton = {
+                    TextButton(onClick = { UpdateState.setInstallStatus(UpdateState.InstallStatus.Idle) }) {
+                        Text(stringResource(R.string.ok))
+                    }
+                },
+            )
+        }
+
+        val remoteServer by RemoteControlManager.remoteServer.collectAsState()`,
+		"MainActivity.kt install status observers",
+	); err != nil {
+		return "", err
+	}
+	return replaceOnce(
+		text,
+		"    override fun onDestroy() {",
+		`    override fun onResume() {
+        super.onResume()
+        val pendingFile = UpdateState.pendingInstallApk.value ?: return
+        val waitingPermission = UpdateState.pendingInstallAfterPermission.value
+        UpdateState.pendingInstallApk.value = null
+        UpdateState.pendingInstallAfterPermission.value = false
+        if (!pendingFile.exists()) {
+            return
+        }
+        if (waitingPermission &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            return
+        }
+        val downloadUrl = UpdateState.updateInfo.value?.downloadUrl.orEmpty()
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                Vendor.downloadAndInstall(this@MainActivity, downloadUrl)
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to resume pending update install", e)
+                UpdateState.setInstallStatus(UpdateState.InstallStatus.Failed(e.message ?: "Failed to install update"))
+            }
+        }
+    }
+
+    override fun onDestroy() {`,
+		"MainActivity.kt onResume pending install",
+	)
+}
+
+func OverlayAppSettingsScreen(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return replaceOnce(
+		text,
+		`                        withContext(Dispatchers.IO) {
+                            Vendor.downloadAndInstall(context, updateInfo!!.downloadUrl)
+                        }
+                        showDownloadDialog = false`,
+		`                        withContext(Dispatchers.IO) {
+                            Vendor.downloadAndInstall(context, updateInfo!!.downloadUrl)
+                        }
+                        UpdateState.downloadProgress.value = null
+                        showDownloadDialog = false`,
+		"AppSettingsScreen.kt reset downloadProgress",
+	)
 }
 
 func OverlayUpdateSource(source string) (string, error) {
@@ -1287,8 +1851,15 @@ func overlayClient(client pinnedClientInfo, version string, versionCode int) err
 		{"app/build.gradle.kts", OverlayGradle},
 		{"app/src/main/res/xml/shortcuts.xml", OverlayShortcuts},
 		{"app/src/main/java/io/nekohasekai/sfa/update/UpdateSource.kt", OverlayUpdateSource},
+		{"app/src/main/java/io/nekohasekai/sfa/update/UpdateState.kt", OverlayUpdateState},
 		{"app/src/other/java/io/nekohasekai/sfa/vendor/Vendor.kt", OverlayVendorUpdateSources},
+		{"app/src/other/java/io/nekohasekai/sfa/vendor/ApkInstaller.kt", OverlayApkInstaller},
+		{"app/src/github/java/io/nekohasekai/sfa/vendor/ApkDownloader.kt", OverlayApkDownloader},
+		{"app/src/github/java/io/nekohasekai/sfa/vendor/SystemPackageInstaller.kt", OverlaySystemPackageInstaller},
+		{"app/src/github/java/io/nekohasekai/sfa/vendor/InstallResultReceiver.kt", OverlayInstallResultReceiver},
 		{"app/src/github/java/io/nekohasekai/sfa/vendor/UpdateWorker.kt", OverlayUpdateWorker},
+		{"app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt", OverlayMainActivity},
+		{"app/src/main/java/io/nekohasekai/sfa/compose/screen/settings/AppSettingsScreen.kt", OverlayAppSettingsScreen},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HookStatusClient.kt", OverlayHookStatusClient},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HookErrorClient.kt", OverlayHookErrorClient},
 		{"app/src/main/java/io/nekohasekai/sfa/utils/HTTPClient.kt", OverlayHTTPClient},

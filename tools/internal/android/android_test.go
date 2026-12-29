@@ -463,6 +463,7 @@ enum class UpdateSource {
 	}
 
 	upstreamVendor := readOrFallback("app/src/other/java/io/nekohasekai/sfa/vendor/Vendor.kt", `package io.nekohasekai.sfa.vendor
+import android.util.Log
 object Vendor : VendorInterface {
     override val updateSources = listOf(UpdateSource.GITHUB, UpdateSource.FDROID)
 
@@ -475,6 +476,16 @@ object Vendor : VendorInterface {
             }
         }
     }
+
+    override suspend fun downloadAndInstall(context: android.content.Context, downloadUrl: String) {
+        val cachedApk = UpdateState.cachedApkFile.value
+        val apkFile = if (cachedApk != null && cachedApk.exists() && cachedApk.length() > 0) {
+            cachedApk
+        } else {
+            ApkDownloader().use { it.download(downloadUrl) }
+        }
+        ApkInstaller.install(context, apkFile)
+    }
 }
 `)
 	patchedVendor, err := OverlayVendorUpdateSources(upstreamVendor)
@@ -486,6 +497,11 @@ object Vendor : VendorInterface {
 	}
 	if strings.Contains(patchedVendor, "checkFDroidUpdate(") {
 		t.Fatal("Vendor.kt still invokes checkFDroidUpdate")
+	}
+	if !strings.Contains(patchedVendor, "isValidCachedApk") ||
+		!strings.Contains(patchedVendor, "PackageInfoCompat.getLongVersionCode") ||
+		!strings.Contains(patchedVendor, "Update package is no longer cached") {
+		t.Fatal("Vendor.kt missing cached APK validation or blank URL guard")
 	}
 	if _, err := OverlayVendorUpdateSources(patchedVendor); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
 		t.Fatalf("expected drift error on re-applying Vendor.kt overlay, got %v", err)
@@ -733,4 +749,105 @@ func TestOverlayClientHandlesNonDirResFiles(t *testing.T) {
 	if !strings.Contains(string(props), "VERSION_NAME=1.14.11-baidu.123") || !strings.Contains(string(props), "VERSION_CODE=12345") {
 		t.Fatalf("unexpected version.properties: %s", string(props))
 	}
+	receiver, err := os.ReadFile(filepath.Join(dst, "app", "src", "github", "java", "io", "nekohasekai", "sfa", "vendor", "InstallResultReceiver.kt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiverText := string(receiver)
+	if !strings.Contains(receiverText, "UpdateState.pendingConfirmIntent") ||
+		strings.Contains(receiverText, "AppLifecycleObserver") ||
+		!strings.Contains(receiverText, `ACTION_INSTALL_COMPLETE = "`+AppID+`.INSTALL_COMPLETE"`) {
+		t.Fatalf("InstallResultReceiver.kt did not compose pendingConfirmIntent cleanly with AppID action: %s", receiverText)
+	}
+	installer, err := os.ReadFile(filepath.Join(dst, "app", "src", "github", "java", "io", "nekohasekai", "sfa", "vendor", "SystemPackageInstaller.kt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	installerText := string(installer)
+	for _, snippet := range []string{
+		"FileProvider.getUriForFile",
+		"Intent.ACTION_VIEW",
+		"ACTION_MANAGE_UNKNOWN_APP_SOURCES",
+		"canRequestPackageInstalls()",
+		"AppLifecycleObserver.isForeground.value",
+	} {
+		if !strings.Contains(installerText, snippet) {
+			t.Fatalf("SystemPackageInstaller.kt missing %q", snippet)
+		}
+	}
+}
+
+func TestAndroidUpdateInstallOverlaysAgainstPinnedClient(t *testing.T) {
+	candidate := findPinnedClientDir(t)
+	if candidate == "" {
+		t.Skip("Pinned Android client checkout not present; CI runs this after requirements checkout")
+	}
+	check := func(rel string, overlay func(string) (string, error), expectedSnippets []string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(candidate, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		patched, err := overlay(string(raw))
+		if err != nil {
+			t.Fatalf("overlay %s: %v", rel, err)
+		}
+		for _, snippet := range expectedSnippets {
+			if !strings.Contains(patched, snippet) {
+				t.Fatalf("%s missing expected snippet: %s", rel, snippet)
+			}
+		}
+		if _, err := overlay(patched); err == nil || !strings.Contains(err.Error(), "changed; update the build overlay") {
+			t.Fatalf("%s re-apply should fail with drift error, got %v", rel, err)
+		}
+	}
+	check("app/src/main/java/io/nekohasekai/sfa/update/UpdateState.kt", OverlayUpdateState, []string{
+		"import android.content.Intent",
+		"val pendingInstallApk = mutableStateOf<File?>(null)",
+		"val pendingInstallAfterPermission = mutableStateOf(false)",
+		"val pendingConfirmIntent = mutableStateOf<Intent?>(null)",
+		"updateInfo.value?.versionCode != info.versionCode",
+		"pendingConfirmIntent.value = null",
+	})
+	check("app/src/github/java/io/nekohasekai/sfa/vendor/ApkDownloader.kt", OverlayApkDownloader, []string{
+		`File(cacheDir, "update.apk.tmp")`,
+		"UpdateState.downloadProgress.value = null",
+		"tempFile.renameTo(apkFile)",
+		"tempFile.delete()",
+	})
+	check("app/src/github/java/io/nekohasekai/sfa/vendor/SystemPackageInstaller.kt", OverlaySystemPackageInstaller, []string{
+		"canRequestPackageInstalls(context: Context)",
+		"val foregroundActivity = activity?.takeIf",
+		"Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()",
+		"UpdateState.pendingInstallAfterPermission.value = true",
+		"AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES",
+		"FileProvider.getUriForFile",
+		"Intent.ACTION_VIEW",
+		"AndroidPackageInstaller.SessionParams.USER_ACTION_REQUIRED",
+		"packageInstaller.abandonSession(sessionId)",
+	})
+	check("app/src/github/java/io/nekohasekai/sfa/vendor/InstallResultReceiver.kt", OverlayInstallResultReceiver, []string{
+		"UpdateState.pendingConfirmIntent.value = it",
+		`const val ACTION_INSTALL_COMPLETE = "io.nekohasekai.sfa.INSTALL_COMPLETE"`,
+	})
+	check("app/src/other/java/io/nekohasekai/sfa/vendor/ApkInstaller.kt", OverlayApkInstaller, []string{
+		"import kotlinx.coroutines.withTimeoutOrNull",
+		"if (method == InstallMethod.PACKAGE_INSTALLER && !SystemPackageInstaller.canRequestPackageInstalls(context))",
+		"withTimeoutOrNull(10_000L)",
+		"catch (e: CancellationException)",
+		"SystemPackageInstaller.install(context, apkFile)",
+	})
+	check("app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt", OverlayMainActivity, []string{
+		"import io.nekohasekai.sfa.utils.AppLifecycleObserver",
+		"Startup update check failed; keeping cached update state",
+		"UpdateState.downloadProgress.value = null",
+		"LaunchedEffect(pendingConfirmIntent, isAppForeground)",
+		"installStatus as? UpdateState.InstallStatus.Failed",
+		"override fun onResume()",
+		"val waitingPermission = UpdateState.pendingInstallAfterPermission.value",
+	})
+	check("app/src/main/java/io/nekohasekai/sfa/compose/screen/settings/AppSettingsScreen.kt", OverlayAppSettingsScreen, []string{
+		"UpdateState.downloadProgress.value = null",
+		"showDownloadDialog = false",
+	})
 }
