@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -41,21 +42,23 @@ type gateway struct {
 
 type Outbound struct {
 	outbound.Adapter
-	logger        logger.ContextLogger
-	dialer        N.Dialer
-	manager       adapter.OutboundManager
-	fallbackTag   string
-	fallback      adapter.Outbound
-	host          string
-	secret        string
-	userAgent     string
-	timeout       time.Duration
-	fallbackTTL   time.Duration
-	now           func() time.Time
-	access        sync.Mutex
-	gateways      []gateway
-	nextGateway   int
-	fallbackHosts map[string]time.Time
+	logger           logger.ContextLogger
+	dialer           N.Dialer
+	manager          adapter.OutboundManager
+	fallbackTag      string
+	fallback         adapter.Outbound
+	host             string
+	secret           string
+	userAgent        string
+	requestSuffix    []byte
+	timeout          time.Duration
+	fallbackTTL      time.Duration
+	now              func() time.Time
+	access           sync.Mutex
+	gateways         []gateway
+	nextGateway      int
+	hasFallbackHosts atomic.Bool
+	fallbackHosts    map[M.Socksaddr]time.Time
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.BaiduOutboundOptions) (adapter.Outbound, error) {
@@ -119,11 +122,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return &Outbound{
 		Adapter: outbound.NewAdapter(C.TypeBaidu, tag, []string{N.NetworkTCP}, dependencies),
 		logger:  logger, dialer: outboundDialer,
-		manager:     service.FromContext[adapter.OutboundManager](ctx),
-		fallbackTag: options.Fallback,
-		host:        options.Host, secret: options.Secret, userAgent: options.UserAgent,
-		timeout: timeout, fallbackTTL: fallbackTTL, now: time.Now,
-		gateways: gateways, fallbackHosts: make(map[string]time.Time),
+		manager:       service.FromContext[adapter.OutboundManager](ctx),
+		fallbackTag:   options.Fallback,
+		host:          options.Host, secret: options.Secret, userAgent: options.UserAgent,
+		requestSuffix: buildConnectRequestSuffix(options.Host, options.UserAgent, options.Secret),
+		timeout:       timeout, fallbackTTL: fallbackTTL, now: time.Now,
+		gateways: gateways, fallbackHosts: make(map[M.Socksaddr]time.Time),
 	}, nil
 }
 
@@ -156,6 +160,7 @@ func (h *Outbound) InterfaceUpdated(_ context.Context) {
 		h.gateways[i].failedAt = time.Time{}
 	}
 	clear(h.fallbackHosts)
+	h.hasFallbackHosts.Store(false)
 	h.access.Unlock()
 }
 
@@ -173,7 +178,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "outbound connection to ", destination)
-	if h.fallback != nil && h.useFallback(destination.String()) {
+	if h.fallback != nil && h.useFallback(destination) {
 		return h.fallback.DialContext(ctx, N.NetworkTCP, destination)
 	}
 	var lastErr error
@@ -183,7 +188,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			lastErr = err
 			break
 		}
-		conn, err = connect(ctx, conn, destination, h.host, h.userAgent, h.secret, h.timeout)
+		if len(h.requestSuffix) > 0 {
+			conn, err = connectWithSuffix(ctx, conn, destination, h.requestSuffix, h.timeout)
+		} else {
+			conn, err = connect(ctx, conn, destination, h.host, h.userAgent, h.secret, h.timeout)
+		}
 		if err == nil {
 			return conn, nil
 		}
@@ -194,7 +203,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		var statusErr *StatusError
 		if errors.As(err, &statusErr) && (statusErr.StatusCode == 403 || statusErr.StatusCode == 503) {
 			if h.fallback != nil {
-				h.rememberFallback(destination.String())
+				h.rememberFallback(destination)
 			}
 			break
 		}
@@ -270,23 +279,32 @@ func (h *Outbound) pickGateway() (int, M.Socksaddr) {
 	return start, h.gateways[start].address
 }
 
-func (h *Outbound) useFallback(host string) bool {
+func (h *Outbound) useFallback(destination M.Socksaddr) bool {
+	if !h.hasFallbackHosts.Load() {
+		return false
+	}
 	h.access.Lock()
 	defer h.access.Unlock()
-	expires, loaded := h.fallbackHosts[host]
+	expires, loaded := h.fallbackHosts[destination]
 	if loaded && !h.now().Before(expires) {
-		delete(h.fallbackHosts, host)
+		delete(h.fallbackHosts, destination)
+		if len(h.fallbackHosts) == 0 {
+			h.hasFallbackHosts.Store(false)
+		}
 		return false
 	}
 	return loaded
 }
 
-func (h *Outbound) rememberFallback(host string) {
+func (h *Outbound) rememberFallback(destination M.Socksaddr) {
 	if h.fallbackTTL <= 0 {
 		return
 	}
 	h.access.Lock()
 	defer h.access.Unlock()
+	if h.fallbackHosts == nil {
+		h.fallbackHosts = make(map[M.Socksaddr]time.Time)
+	}
 	now := h.now()
 	if len(h.fallbackHosts) >= maxRememberedHosts {
 		for host, expires := range h.fallbackHosts {
@@ -298,7 +316,8 @@ func (h *Outbound) rememberFallback(host string) {
 			clear(h.fallbackHosts)
 		}
 	}
-	h.fallbackHosts[host] = now.Add(h.fallbackTTL)
+	h.fallbackHosts[destination] = now.Add(h.fallbackTTL)
+	h.hasFallbackHosts.Store(true)
 }
 
 func containsTCP(networks []string) bool {
@@ -362,15 +381,13 @@ func validAddress(address M.Socksaddr) bool {
 		return false
 	}
 	if address.IsDomain() {
-		for _, c := range address.Fqdn {
-			if c <= ' ' || c == 127 || strings.ContainsRune("/\\:#?@[]", c) {
+		for i := 0; i < len(address.Fqdn); i++ {
+			switch c := address.Fqdn[i]; {
+			case c <= ' ' || c == 127:
+				return false
+			case c == '/' || c == '\\' || c == ':' || c == '#' || c == '?' || c == '@' || c == '[' || c == ']':
 				return false
 			}
-		}
-	}
-	for _, c := range address.String() {
-		if c <= ' ' || c == 127 {
-			return false
 		}
 	}
 	return true

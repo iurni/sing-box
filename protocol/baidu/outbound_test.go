@@ -592,7 +592,7 @@ func TestConcurrentFallbackMemoryIsBounded(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			for item := range 200 {
-				host := fmt.Sprintf("target-%d-%d.test:443", worker, item)
+				host := M.ParseSocksaddrHostPort(fmt.Sprintf("target-%d-%d.test", worker, item), 443)
 				client.rememberFallback(host)
 				client.useFallback(host)
 				client.pickGateway()
@@ -764,7 +764,8 @@ func TestConnectFailureCooldownAndInterfaceUpdated(t *testing.T) {
 		options.ConnectTimeout = badoption.Duration(200 * time.Millisecond)
 	})
 	client.fallbackTTL = time.Minute
-	client.rememberFallback("blocked.test:443")
+	blockedHost := M.ParseSocksaddr("blocked.test:443")
+	client.rememberFallback(blockedHost)
 
 	conn, err := client.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.test:443"))
 	if err != nil {
@@ -782,7 +783,7 @@ func TestConnectFailureCooldownAndInterfaceUpdated(t *testing.T) {
 	if !client.gateways[0].failedAt.IsZero() {
 		t.Fatal("InterfaceUpdated did not clear gateway cooldown")
 	}
-	if client.useFallback("blocked.test:443") {
+	if client.useFallback(blockedHost) {
 		t.Fatal("InterfaceUpdated did not clear remembered fallback hosts")
 	}
 }
