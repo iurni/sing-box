@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -190,10 +191,12 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 	ctx := log.ContextWithNewID(h.ctx)
 	conn := newMieruSessionConn(rawConn, nil)
 
-	_ = conn.SetReadDeadline(time.Now().Add(defaultHandshakeTimeout))
+	handshakeTimer := time.AfterFunc(defaultHandshakeTimeout, func() {
+		_ = conn.Close()
+	})
 	command, destination, err := readSocks5Request(conn)
-	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
+		handshakeTimer.Stop()
 		_ = conn.Close()
 		h.logger.DebugContext(ctx, "failed to read mieru request: ", err)
 		return
@@ -202,20 +205,30 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 	switch command {
 	case mieruconstant.Socks5ConnectCmd:
 		if !destination.IsValid() {
+			handshakeTimer.Stop()
 			_ = conn.Close()
 			h.logger.DebugContext(ctx, "invalid mieru TCP destination")
 			return
 		}
 	case mieruconstant.Socks5UDPAssociateCmd:
 	default:
+		handshakeTimer.Stop()
 		_ = conn.Close()
 		h.logger.WarnContext(ctx, "unsupported mieru command: ", command)
 		return
 	}
 
-	_ = conn.SetWriteDeadline(time.Now().Add(defaultHandshakeTimeout))
+	// Yield once so the newly spawned Session.runOutputLoop goroutine can drain
+	// openSessionResponse (seq=0) from sendQueue before writeSocks5SuccessResponse
+	// enters upstream mieru's Session.writeChunk; otherwise seqAfterWrite==seqBeforeWrite==0
+	// triggers a 100us time.Sleep(backPressureDelay) stall on new 0-RTT sessions.
+	runtime.Gosched()
 	err = writeSocks5SuccessResponse(conn)
-	_ = conn.SetWriteDeadline(time.Time{})
+	if !handshakeTimer.Stop() {
+		_ = conn.Close()
+		h.logger.DebugContext(ctx, "mieru handshake timed out")
+		return
+	}
 	if err != nil {
 		_ = conn.Close()
 		h.logger.DebugContext(ctx, "failed to write mieru response: ", err)
@@ -256,30 +269,37 @@ func (h *Inbound) handleConnection(rawConn net.Conn) {
 		h.router.RouteConnectionEx(ctx, conn, metadata, nil)
 	case mieruconstant.Socks5UDPAssociateCmd:
 		metadata.UDPTimeout = h.udpTimeout
-		var packetConn N.PacketConn = newMieruPacketConn(conn)
+		pc := newMieruPacketConn(conn)
+		var packetConn N.PacketConn = pc
 		if needsFirstPacketDest(destination) {
+			var firstPacketTimer *time.Timer
 			if h.udpTimeout > 0 {
-				_ = conn.SetReadDeadline(time.Now().Add(h.udpTimeout))
+				firstPacketTimer = time.AfterFunc(h.udpTimeout, func() {
+					_ = pc.Close()
+				})
 			}
 			firstPacket := buf.NewPacket()
-			firstDest, readErr := packetConn.ReadPacket(firstPacket)
-			if h.udpTimeout > 0 {
-				_ = conn.SetReadDeadline(time.Time{})
+			firstDest, readErr := pc.ReadPacket(firstPacket)
+			if firstPacketTimer != nil && !firstPacketTimer.Stop() {
+				firstPacket.Release()
+				_ = pc.Close()
+				h.logger.DebugContext(ctx, "timed out reading first mieru UDP packet")
+				return
 			}
 			if readErr != nil {
 				firstPacket.Release()
-				_ = packetConn.Close()
+				_ = pc.Close()
 				h.logger.DebugContext(ctx, "failed to read first mieru UDP packet: ", readErr)
 				return
 			}
 			if !firstDest.IsValid() {
 				firstPacket.Release()
-				_ = packetConn.Close()
+				_ = pc.Close()
 				h.logger.DebugContext(ctx, "invalid mieru UDP destination")
 				return
 			}
 			metadata.Destination = firstDest
-			packetConn = bufio.NewCachedPacketConn(packetConn, firstPacket, firstDest)
+			packetConn = bufio.NewCachedPacketConn(pc, firstPacket, firstDest)
 		}
 		if metadata.User != "" {
 			if metadata.Destination.IsValid() {
@@ -382,10 +402,7 @@ func (f *mieruListenerFactory) ListenPacket(_ context.Context, _, address string
 	if err != nil {
 		return nil, err
 	}
-	wrapped := &mieruUDPListenerConn{
-		PacketConn: udpConn,
-		owner:      l,
-	}
+	wrapped := newMieruUDPListenerConn(udpConn, l)
 	f.record(wrapped, udpConn.LocalAddr())
 	return wrapped, nil
 }
@@ -415,16 +432,144 @@ func (l *mieruTCPListener) Close() error {
 	return l.closeErr
 }
 
+type cachedUDPAddr struct {
+	ap   netip.AddrPort
+	addr *net.UDPAddr
+}
+
 type mieruUDPListenerConn struct {
 	net.PacketConn
-	owner     *listener.Listener
-	closeOnce sync.Once
-	closeErr  error
+	readAddrPort    udpAddrPortReader
+	writeAddrPort   udpAddrPortWriter
+	lastAddr        atomic.Pointer[cachedUDPAddr]
+	deadlineMu      sync.Mutex
+	closed          bool
+	pendingDeadline time.Time
+	appliedDeadline time.Time
+	hasApplied      bool
+	owner           *listener.Listener
+	closeOnce       sync.Once
+	closeErr        error
+}
+
+func newMieruUDPListenerConn(conn net.PacketConn, owner *listener.Listener) *mieruUDPListenerConn {
+	return &mieruUDPListenerConn{
+		PacketConn:    conn,
+		readAddrPort:  unwrapUDPAddrPortReader(conn),
+		writeAddrPort: unwrapUDPAddrPortWriter(conn),
+		owner:         owner,
+	}
+}
+
+func (c *mieruUDPListenerConn) maybeExtendCoalescedDeadline() bool {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed || !c.hasApplied || c.pendingDeadline.IsZero() || !c.appliedDeadline.Before(c.pendingDeadline) {
+		return false
+	}
+	if time.Until(c.pendingDeadline) <= 0 {
+		return false
+	}
+	if err := c.PacketConn.SetReadDeadline(c.pendingDeadline); err != nil {
+		return false
+	}
+	c.appliedDeadline = c.pendingDeadline
+	return true
+}
+
+func (c *mieruUDPListenerConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		var (
+			n    int
+			addr net.Addr
+			ap   netip.AddrPort
+			err  error
+		)
+		if c.readAddrPort != nil {
+			n, ap, err = c.readAddrPort.ReadFromUDPAddrPort(p)
+		} else {
+			n, addr, err = c.PacketConn.ReadFrom(p)
+		}
+		if err != nil {
+			if n == 0 && E.IsTimeout(err) && c.maybeExtendCoalescedDeadline() {
+				continue
+			}
+			return n, addr, err
+		}
+		if c.readAddrPort != nil {
+			if !ap.IsValid() {
+				return n, nil, nil
+			}
+			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+			if cached := c.lastAddr.Load(); cached != nil && cached.ap == ap {
+				return n, cached.addr, nil
+			}
+			udpAddr := net.UDPAddrFromAddrPort(ap)
+			c.lastAddr.Store(&cachedUDPAddr{ap: ap, addr: udpAddr})
+			return n, udpAddr, nil
+		}
+		return n, addr, nil
+	}
+}
+
+func (c *mieruUDPListenerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writeAddrPort != nil && addr != nil {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok {
+			if udpAddr != nil && udpAddr.Port >= 0 && udpAddr.Port <= 65535 {
+				if ap := udpAddr.AddrPort(); ap.IsValid() {
+					ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+					return c.writeAddrPort.WriteToUDPAddrPort(p, ap)
+				}
+			}
+		} else if sa := M.SocksaddrFromNet(addr).Unwrap(); sa.IsIP() {
+			return c.writeAddrPort.WriteToUDPAddrPort(p, sa.AddrPort())
+		}
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *mieruUDPListenerConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	if c.closed {
+		c.deadlineMu.Unlock()
+		return net.ErrClosed
+	}
+	c.pendingDeadline = t
+	if shouldCoalesceReadDeadline(c.hasApplied, c.appliedDeadline, t) {
+		c.deadlineMu.Unlock()
+		return nil
+	}
+	err := c.PacketConn.SetReadDeadline(t)
+	if err == nil {
+		c.appliedDeadline = t
+		c.hasApplied = true
+	}
+	c.deadlineMu.Unlock()
+	return err
+}
+
+func (c *mieruUDPListenerConn) SetDeadline(t time.Time) error {
+	readErr := c.SetReadDeadline(t)
+	writeErr := c.PacketConn.SetWriteDeadline(t)
+	if readErr != nil {
+		return readErr
+	}
+	return writeErr
 }
 
 func (c *mieruUDPListenerConn) Close() error {
 	c.closeOnce.Do(func() {
-		c.closeErr = c.owner.Close()
+		c.deadlineMu.Lock()
+		c.closed = true
+		c.pendingDeadline = time.Time{}
+		c.appliedDeadline = time.Time{}
+		c.hasApplied = false
+		c.deadlineMu.Unlock()
+		if c.owner != nil {
+			c.closeErr = c.owner.Close()
+		} else {
+			c.closeErr = c.PacketConn.Close()
+		}
 	})
 	return c.closeErr
 }

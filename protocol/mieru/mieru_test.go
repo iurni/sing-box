@@ -1119,12 +1119,12 @@ func TestMieruInboundAsyncHandshakeNoHeadOfLineBlocking(t *testing.T) {
 	defer out.Close()
 
 	// Open a stalled session that sends only 1 byte of the SOCKS5 header (so server enters readSocks5Request and waits).
-	inst, endDial, err := out.acquireMux()
+	inst, err := out.acquireMux()
 	if err != nil {
 		t.Fatal(err)
 	}
 	stalledConn, err := inst.mux.DialContext(context.Background())
-	endDial()
+	inst.dialWG.Done()
 	if err != nil {
 		out.releaseStream(inst, false)
 		t.Fatal(err)
@@ -2288,12 +2288,12 @@ func TestMieruInboundUDPAssociateUnspecifiedDestResolvesFromFirstPacket(t *testi
 
 	dialRawSession := func(t *testing.T) (net.Conn, func()) {
 		t.Helper()
-		inst, endDial, err := out.acquireMux()
+		inst, err := out.acquireMux()
 		if err != nil {
 			t.Fatal(err)
 		}
 		s, err := inst.mux.DialContext(context.Background())
-		endDial()
+		inst.dialWG.Done()
 		if err != nil {
 			out.releaseStream(inst, false)
 			t.Fatal(err)
@@ -2989,4 +2989,909 @@ func (c *blockingTestPacketConn) SetReadDeadline(time.Time) error {
 
 func (c *blockingTestPacketConn) SetWriteDeadline(time.Time) error {
 	return nil
+}
+
+type countingWipeDeadlineConn struct {
+	wipeDeadlineConn
+	readDeadlineCalls  atomic.Int64
+	writeDeadlineCalls atomic.Int64
+}
+
+func (c *countingWipeDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.readDeadlineCalls.Add(1)
+	return c.wipeDeadlineConn.SetReadDeadline(t)
+}
+
+func (c *countingWipeDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadlineCalls.Add(1)
+	return c.wipeDeadlineConn.SetWriteDeadline(t)
+}
+
+func TestMieruSessionConnZeroDeadlineFastPathAndTransitions(t *testing.T) {
+	mock := &countingWipeDeadlineConn{}
+	sc := newMieruSessionConn(mock, nil)
+
+	buf1 := make([]byte, 1)
+	for range 5 {
+		if n, err := sc.Read(buf1); err != nil || n != 1 {
+			t.Fatalf("steady-state Read = (%d, %v), want (1, nil)", n, err)
+		}
+		if n, err := sc.Write(buf1); err != nil || n != 1 {
+			t.Fatalf("steady-state Write = (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if got := mock.readDeadlineCalls.Load(); got != 0 {
+		t.Fatalf("steady-state SetReadDeadline calls = %d, want 0", got)
+	}
+	if got := mock.writeDeadlineCalls.Load(); got != 0 {
+		t.Fatalf("steady-state SetWriteDeadline calls = %d, want 0", got)
+	}
+
+	// Non-zero read deadline must re-apply on every Read (persistent semantics).
+	future := time.Now().Add(time.Minute)
+	if err := sc.SetReadDeadline(future); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if n, err := sc.Read(buf1); err != nil || n != 1 {
+			t.Fatalf("deadline Read = (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if got := mock.readDeadlineCalls.Load(); got != 3 {
+		t.Fatalf("SetReadDeadline calls with active deadline = %d, want 3 (1 set + 2 reads)", got)
+	}
+	// Clearing to zero must restore the fast path.
+	if err := sc.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		if n, err := sc.Read(buf1); err != nil || n != 1 {
+			t.Fatalf("post-clear Read = (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if got := mock.readDeadlineCalls.Load(); got != 4 {
+		t.Fatalf("SetReadDeadline calls after clearing to zero = %d, want 4", got)
+	}
+
+	// Same transition checks for write deadlines.
+	if err := sc.SetWriteDeadline(future); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if n, err := sc.Write(buf1); err != nil || n != 1 {
+			t.Fatalf("deadline Write = (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if got := mock.writeDeadlineCalls.Load(); got != 3 {
+		t.Fatalf("SetWriteDeadline calls with active deadline = %d, want 3", got)
+	}
+	if err := sc.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		if n, err := sc.Write(buf1); err != nil || n != 1 {
+			t.Fatalf("post-clear Write = (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if got := mock.writeDeadlineCalls.Load(); got != 4 {
+		t.Fatalf("SetWriteDeadline calls after clearing to zero = %d, want 4", got)
+	}
+
+	// Concurrent deadline toggles + Read/Write under -race.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		b := make([]byte, 1)
+		for range 200 {
+			_, _ = sc.Read(b)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		b := []byte{'a'}
+		for range 200 {
+			_, _ = sc.Write(b)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			if i%2 == 0 {
+				_ = sc.SetReadDeadline(time.Now().Add(time.Minute))
+			} else {
+				_ = sc.SetReadDeadline(time.Time{})
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			if i%2 == 0 {
+				_ = sc.SetWriteDeadline(time.Now().Add(time.Minute))
+			} else {
+				_ = sc.SetWriteDeadline(time.Time{})
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+type countingPacketConn struct {
+	net.PacketConn
+	readDeadlineCalls atomic.Int64
+	readFromCalls     atomic.Int64
+	writeToCalls      atomic.Int64
+}
+
+func (c *countingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.readFromCalls.Add(1)
+	return c.PacketConn.ReadFrom(p)
+}
+
+func (c *countingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.writeToCalls.Add(1)
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *countingPacketConn) SetReadDeadline(t time.Time) error {
+	c.readDeadlineCalls.Add(1)
+	return c.PacketConn.SetReadDeadline(t)
+}
+
+type replaceablePacketConnWrapper struct {
+	net.PacketConn
+}
+
+func (w *replaceablePacketConnWrapper) Upstream() any           { return w.PacketConn }
+func (w *replaceablePacketConnWrapper) ReaderReplaceable() bool { return true }
+func (w *replaceablePacketConnWrapper) WriterReplaceable() bool { return true }
+
+func TestMieruDeadlineCoalescingEdgeCases(t *testing.T) {
+	t.Run("shouldCoalesceReadDeadline_rules", func(t *testing.T) {
+		now := time.Now()
+		if shouldCoalesceReadDeadline(false, now.Add(60*time.Second), now.Add(60*time.Second)) {
+			t.Fatal("must not coalesce first deadline (!hasApplied)")
+		}
+		if shouldCoalesceReadDeadline(true, time.Time{}, now.Add(60*time.Second)) {
+			t.Fatal("must not coalesce when applied is zero")
+		}
+		if shouldCoalesceReadDeadline(true, now.Add(60*time.Second), time.Time{}) {
+			t.Fatal("must not coalesce zero requested deadline")
+		}
+		if shouldCoalesceReadDeadline(true, now.Add(60*time.Second), now.Add(-time.Second)) {
+			t.Fatal("must not coalesce expired requested deadline")
+		}
+		if shouldCoalesceReadDeadline(true, now.Add(60*time.Second), now.Add(10*time.Second)) {
+			t.Fatal("must not coalesce shorter requested deadline")
+		}
+		if shouldCoalesceReadDeadline(true, now.Add(10*time.Second), now.Add(20*time.Second)) {
+			t.Fatal("must not coalesce when remaining < 30s")
+		}
+		if shouldCoalesceReadDeadline(true, now.Add(60*time.Second), now.Add(10*time.Minute)) {
+			t.Fatal("must not coalesce when requested is far beyond 2x remaining")
+		}
+		if !shouldCoalesceReadDeadline(true, now.Add(60*time.Second), now.Add(60*time.Second+50*time.Millisecond)) {
+			t.Fatal("expected far-future 60s deadline to coalesce")
+		}
+		if !shouldCoalesceReadDeadline(true, now.Add(90*time.Second), now.Add(120*time.Second)) {
+			t.Fatal("expected far-future 120s deadline with 90s remaining to coalesce")
+		}
+	})
+
+	t.Run("buffered_conn_coalesce_shorter_zero_expired_close", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, aErr := ln.Accept()
+			if aErr == nil {
+				accepted <- c
+			}
+		}()
+		rawClient, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawClient.Close()
+		server := <-accepted
+		defer server.Close()
+
+		counted := &countingStreamConn{Conn: rawClient}
+		bc := newMieruBufferedConn(counted)
+		defer bc.Close()
+
+		// Stream 256 KiB (at least 4 full 64 KiB refills) with a fresh 60s deadline
+		// every 1 KiB chunk: underlying SetReadDeadline must coalesce to 1 call.
+		const total = 256 * 1024
+		writeDone := make(chan error, 1)
+		go func() {
+			_, wErr := server.Write(bytes.Repeat([]byte{0x7e}, total))
+			writeDone <- wErr
+		}()
+		chunk := make([]byte, 1024)
+		for rem := total; rem > 0; rem -= len(chunk) {
+			if err := bc.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(bc, chunk); err != nil {
+				t.Fatal(err)
+			}
+			if err := bc.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if wErr := <-writeDone; wErr != nil {
+			t.Fatal(wErr)
+		}
+		if got := counted.readDeadlineSets.Load(); got != 1 {
+			t.Fatalf("coalesced refills readDeadlineSets = %d, want 1", got)
+		}
+
+		// Shorter deadline (30ms) after coalesced 60s must propagate immediately and time out.
+		if err := bc.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := bc.Read(chunk[:1]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("shorter deadline Read err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("shorter deadline took %v", elapsed)
+		}
+
+		// Zero deadline must propagate and allow delayed data to arrive.
+		if err := bc.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			_, _ = server.Write([]byte("0123456789"))
+		}()
+		got2 := make([]byte, 2)
+		if _, err := io.ReadFull(bc, got2); err != nil {
+			t.Fatalf("zero-deadline Read: %v", err)
+		}
+		if string(got2) != "01" {
+			t.Fatalf("got %q, want 01", got2)
+		}
+
+		// Expired deadline while buffered data remains in bufio.Reader must fail immediately,
+		// and clearing to zero must recover the remaining buffered bytes intact.
+		if err := bc.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bc.Read(chunk[:1]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expired deadline on buffered data err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if err := bc.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		rest := make([]byte, 8)
+		if _, err := io.ReadFull(bc, rest); err != nil {
+			t.Fatalf("Read remaining buffered bytes after clear: %v", err)
+		}
+		if string(rest) != "23456789" {
+			t.Fatalf("rest = %q, want 23456789", rest)
+		}
+
+		// Close during blocked Read with 60s deadline must unblock promptly.
+		if err := bc.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		readDone := make(chan error, 1)
+		go func() {
+			_, rErr := bc.Read(chunk[:1])
+			readDone <- rErr
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if err := bc.Close(); err != nil {
+			t.Fatalf("Close during Read: %v", err)
+		}
+		select {
+		case rErr := <-readDone:
+			if rErr == nil {
+				t.Fatal("expected error from Read interrupted by Close")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked Read did not unblock after Close")
+		}
+	})
+
+	t.Run("udp_client_packet_conn_coalesce_edge_cases_and_addrport", func(t *testing.T) {
+		server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		clientRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clientRaw.Close()
+
+		serverAP := server.LocalAddr().(*net.UDPAddr).AddrPort()
+		counted := &countingPacketConn{PacketConn: clientRaw}
+		wrapped := newMieruUDPClientPacketConn(counted, serverAP, serverAP)
+
+		// 50 consecutive 60s deadlines must coalesce to 1 underlying SetReadDeadline.
+		for range 50 {
+			if err := wrapped.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := counted.readDeadlineCalls.Load(); got != 1 {
+			t.Fatalf("coalesced UDP client SetReadDeadline calls = %d, want 1", got)
+		}
+
+		// Non-replaceable wrapper must NOT be bypassed by ReadFromUDPAddrPort/WriteToUDPAddrPort.
+		if _, err := wrapped.WriteTo([]byte("ping"), server.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if counted.writeToCalls.Load() != 1 {
+			t.Fatalf("non-replaceable wrapper WriteTo calls = %d, want 1", counted.writeToCalls.Load())
+		}
+
+		// Shorter deadline propagates immediately and fires cleanly.
+		if err := wrapped.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if got := counted.readDeadlineCalls.Load(); got != 2 {
+			t.Fatalf("shorter UDP client SetReadDeadline calls = %d, want 2", got)
+		}
+		if _, _, err := wrapped.ReadFrom(make([]byte, 32)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("shorter UDP client ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if counted.readFromCalls.Load() != 1 {
+			t.Fatalf("non-replaceable wrapper ReadFrom calls = %d, want 1", counted.readFromCalls.Load())
+		}
+
+		// Zero deadline propagates immediately.
+		if err := wrapped.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := counted.readDeadlineCalls.Load(); got != 3 {
+			t.Fatalf("zero UDP client SetReadDeadline calls = %d, want 3", got)
+		}
+
+		// Expired deadline unblocks a concurrent blocked ReadFrom.
+		readDone := make(chan error, 1)
+		go func() {
+			_, _, rErr := wrapped.ReadFrom(make([]byte, 32))
+			readDone <- rErr
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if err := wrapped.SetReadDeadline(time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case rErr := <-readDone:
+			if !errors.Is(rErr, os.ErrDeadlineExceeded) {
+				t.Fatalf("expired UDP client ReadFrom err = %v, want os.ErrDeadlineExceeded", rErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked UDP client ReadFrom did not unblock on expired deadline")
+		}
+
+		// Replaceable *net.UDPConn uses ReadFromUDPAddrPort/WriteToUDPAddrPort fast path.
+		directRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directRaw.Close()
+		directWrapped := newMieruUDPClientPacketConn(&replaceablePacketConnWrapper{PacketConn: directRaw}, serverAP, serverAP).(*mieruUDPClientPacketConn)
+		if directWrapped.readAddrPort == nil || directWrapped.writeAddrPort == nil {
+			t.Fatal("expected replaceable *net.UDPConn to activate AddrPort fast path")
+		}
+		if _, err := directWrapped.WriteTo([]byte("fast"), server.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		bufIn := make([]byte, 32)
+		_ = server.SetReadDeadline(time.Now().Add(time.Second))
+		// Drain "ping" from earlier test first, then echo "fast".
+		for {
+			n, from, rErr := server.ReadFromUDP(bufIn)
+			if rErr != nil {
+				t.Fatalf("server ReadFromUDP: %v", rErr)
+			}
+			if string(bufIn[:n]) == "fast" {
+				if _, wErr := server.WriteToUDP([]byte("ok-fast"), from); wErr != nil {
+					t.Fatal(wErr)
+				}
+				break
+			}
+		}
+		_ = directWrapped.SetReadDeadline(time.Now().Add(time.Second))
+		n, from, err := directWrapped.ReadFrom(bufIn)
+		if err != nil {
+			t.Fatalf("directWrapped ReadFrom: %v", err)
+		}
+		if string(bufIn[:n]) != "ok-fast" || from != directWrapped.expectedUDP {
+			t.Fatalf("directWrapped ReadFrom = (%q, %v), want (ok-fast, cached expectedUDP)", bufIn[:n], from)
+		}
+	})
+
+	t.Run("udp_listener_conn_coalesce_and_addrport", func(t *testing.T) {
+		raw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+
+		counted := &countingPacketConn{PacketConn: raw}
+		ul := newMieruUDPListenerConn(counted, nil)
+		for range 50 {
+			if err := ul.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := counted.readDeadlineCalls.Load(); got != 1 {
+			t.Fatalf("coalesced UDP listener SetReadDeadline calls = %d, want 1", got)
+		}
+		if err := ul.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if got := counted.readDeadlineCalls.Load(); got != 2 {
+			t.Fatalf("shorter UDP listener SetReadDeadline calls = %d, want 2", got)
+		}
+		if _, _, err := ul.ReadFrom(make([]byte, 32)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("shorter UDP listener ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if err := ul.SetDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := counted.readDeadlineCalls.Load(); got != 3 {
+			t.Fatalf("zero UDP listener SetDeadline calls = %d, want 3", got)
+		}
+
+		// Direct *net.UDPConn listener uses AddrPort fast path + last-client cache.
+		srvRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srvRaw.Close()
+		srv := newMieruUDPListenerConn(srvRaw, nil)
+		if srv.readAddrPort == nil || srv.writeAddrPort == nil {
+			t.Fatal("expected *net.UDPConn listener to activate AddrPort fast path")
+		}
+		cli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		_, _ = cli.WriteToUDP([]byte("pkt1"), srvRaw.LocalAddr().(*net.UDPAddr))
+		_, _ = cli.WriteToUDP([]byte("pkt2"), srvRaw.LocalAddr().(*net.UDPAddr))
+		_ = srv.SetReadDeadline(time.Now().Add(time.Second))
+		b := make([]byte, 32)
+		n1, addr1, err := srv.ReadFrom(b)
+		if err != nil || string(b[:n1]) != "pkt1" {
+			t.Fatalf("pkt1 ReadFrom = (%q, %v)", b[:n1], err)
+		}
+		n2, addr2, err := srv.ReadFrom(b)
+		if err != nil || string(b[:n2]) != "pkt2" {
+			t.Fatalf("pkt2 ReadFrom = (%q, %v)", b[:n2], err)
+		}
+		if addr1 != addr2 {
+			t.Fatalf("expected repeated peer *net.UDPAddr to be cached/reused: %p vs %p", addr1, addr2)
+		}
+		if _, err := srv.WriteTo([]byte("reply"), addr1); err != nil {
+			t.Fatalf("listener WriteTo: %v", err)
+		}
+		_ = cli.SetReadDeadline(time.Now().Add(time.Second))
+		nr, _, err := cli.ReadFromUDP(b)
+		if err != nil || string(b[:nr]) != "reply" {
+			t.Fatalf("cli ReadFromUDP = (%q, %v)", b[:nr], err)
+		}
+	})
+}
+
+func TestMieruConnConcurrentCloseAndPacketFastPath(t *testing.T) {
+	t.Run("buffered_conn", func(t *testing.T) {
+		const rounds = 64
+		var wg sync.WaitGroup
+		for i := range rounds {
+			c1, c2 := net.Pipe()
+			bc := newMieruBufferedConn(c1)
+
+			// Start a blocked Read and race two concurrent Close() calls against it.
+			readStarted := make(chan struct{})
+			wg.Add(3)
+			go func(idx int) {
+				defer wg.Done()
+				close(readStarted)
+				var b [32]byte
+				_, _ = bc.Read(b[:])
+				// Subsequent Read after Close must cleanly report net.ErrClosed.
+				_, _ = bc.Read(b[:])
+			}(i)
+			go func() {
+				defer wg.Done()
+				<-readStarted
+				_ = bc.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				<-readStarted
+				_ = bc.Close()
+				_ = c2.Close()
+			}()
+
+			// Concurrently verify clean data delivery on an independent buffered conn.
+			p1, p2 := net.Pipe()
+			clean := newMieruBufferedConn(p1)
+			want := fmt.Sprintf("clean-stream-%03d", i)
+			go func() {
+				_, _ = p2.Write([]byte(want))
+				_ = p2.Close()
+			}()
+			got := make([]byte, len(want))
+			if _, err := io.ReadFull(clean, got); err != nil {
+				t.Fatalf("round %d clean ReadFull: %v", i, err)
+			}
+			if string(got) != want {
+				t.Fatalf("round %d clean got %q, want %q", i, got, want)
+			}
+			_ = clean.Close()
+			if _, err := clean.Read(got[:1]); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("round %d Read after Close = %v, want net.ErrClosed", i, err)
+			}
+		}
+		wg.Wait()
+	})
+
+	t.Run("packet_conn", func(t *testing.T) {
+		const rounds = 64
+		dest := M.SocksaddrFrom(netip.MustParseAddr("198.51.100.25"), 53)
+		var wg sync.WaitGroup
+		for i := range rounds {
+			c1, c2 := net.Pipe()
+			pc := newMieruPacketConn(c1)
+
+			readStarted := make(chan struct{})
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				close(readStarted)
+				b := buf.NewPacket()
+				defer b.Release()
+				_, _ = pc.ReadPacket(b)
+				b.Reset()
+				_, _ = pc.ReadPacket(b)
+			}()
+			go func() {
+				defer wg.Done()
+				<-readStarted
+				_ = pc.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				<-readStarted
+				_ = pc.Close()
+				_ = c2.Close()
+			}()
+
+			// Concurrently exercise sync.Pool reuse on a clean mieruPacketConn.
+			p1, p2 := net.Pipe()
+			clean := newMieruPacketConn(p1)
+			sender := newMieruPacketConn(p2)
+			want := fmt.Sprintf("clean-packet-%03d", i)
+			go func() {
+				_, _ = sender.WriteTo([]byte(want), dest.UDPAddr())
+				_ = sender.Close()
+			}()
+			rb := buf.NewPacket()
+			gotDest, err := clean.ReadPacket(rb)
+			got := string(rb.Bytes())
+			rb.Release()
+			if err != nil {
+				t.Fatalf("round %d clean ReadPacket: %v", i, err)
+			}
+			if gotDest != dest || got != want {
+				t.Fatalf("round %d clean got (%v, %q), want (%v, %q)", i, gotDest, got, dest, want)
+			}
+			_ = clean.Close()
+			rb2 := buf.NewPacket()
+			_, err = clean.ReadPacket(rb2)
+			rb2.Release()
+			if !E.IsClosed(err) {
+				t.Fatalf("round %d ReadPacket after Close = %v, want closed error", i, err)
+			}
+		}
+		wg.Wait()
+	})
+
+	t.Run("packet_conn_buffered_peek_fast_path", func(t *testing.T) {
+		var wire bytes.Buffer
+		cases := []struct {
+			dest    M.Socksaddr
+			payload []byte
+		}{
+			{M.SocksaddrFrom(netip.MustParseAddr("198.51.100.1"), 53), []byte("ipv4-payload")},
+			{M.SocksaddrFrom(netip.MustParseAddr("2001:db8::1"), 443), []byte("ipv6-payload")},
+			{M.ParseSocksaddrHostPort("fast.example.test", 8443), []byte("fqdn-payload")},
+			{M.SocksaddrFrom(netip.MustParseAddr("198.51.100.2"), 9000), nil},
+		}
+		// Write all 4 frames into a single contiguous wire buffer so a single
+		// Read fills bufio.Reader and packets 2..4 execute the Peek+Discard path.
+		for _, tc := range cases {
+			socksHdrLen := mieruSocks5HeaderLen + socks5AddrPortLen(tc.dest)
+			frameLen := socksHdrLen + len(tc.payload)
+			hdr := make([]byte, mieruFrameHeaderLen+socksHdrLen)
+			writeSocks5UDPFrameHeader(hdr, frameLen, tc.dest)
+			wire.Write(hdr)
+			wire.Write(tc.payload)
+			wire.WriteByte(mieruPacketSuffix)
+		}
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		go func() {
+			_, _ = c2.Write(wire.Bytes())
+			_ = c2.Close()
+		}()
+		pc := newMieruPacketConn(c1)
+		for i, tc := range cases {
+			b := buf.NewPacket()
+			b.Resize(32, 0) // verify front headroom is preserved
+			dest, err := pc.ReadPacket(b)
+			if err != nil {
+				b.Release()
+				t.Fatalf("case %d ReadPacket: %v", i, err)
+			}
+			if dest != tc.dest || !bytes.Equal(b.Bytes(), tc.payload) {
+				got := string(b.Bytes())
+				b.Release()
+				t.Fatalf("case %d got (%v, %q), want (%v, %q)", i, dest, got, tc.dest, tc.payload)
+			}
+			if i > 0 && b.Start() != 32 {
+				start := b.Start()
+				b.Release()
+				t.Fatalf("case %d buffered Peek fast path shifted buffer Start to %d, want 32", i, start)
+			}
+			b.Release()
+		}
+	})
+}
+
+type noDeadlineTrackConn struct {
+	net.Conn
+	setDeadlineCalls atomic.Int64
+	closed           atomic.Bool
+}
+
+func (c *noDeadlineTrackConn) SetDeadline(t time.Time) error {
+	c.setDeadlineCalls.Add(1)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *noDeadlineTrackConn) SetReadDeadline(t time.Time) error {
+	c.setDeadlineCalls.Add(1)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *noDeadlineTrackConn) SetWriteDeadline(t time.Time) error {
+	c.setDeadlineCalls.Add(1)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *noDeadlineTrackConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestMieruStandardHandshakeTimeoutWithoutSetDeadline(t *testing.T) {
+	t.Run("success_never_calls_set_deadline", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		tracked := &noDeadlineTrackConn{Conn: c1}
+		req, err := encodeSocks5Request(mieruconstant.Socks5ConnectCmd, M.ParseSocksaddrHostPort("example.test", 443))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			cmd, dest, rErr := readSocks5Request(c2)
+			if rErr != nil || cmd != mieruconstant.Socks5ConnectCmd || dest.Fqdn != "example.test" || dest.Port != 443 {
+				return
+			}
+			_ = writeSocks5SuccessResponse(c2)
+		}()
+		if err := doStandardHandshakeWithTimeout(context.Background(), tracked, req, time.Second); err != nil {
+			t.Fatalf("doStandardHandshakeWithTimeout: %v", err)
+		}
+		if got := tracked.setDeadlineCalls.Load(); got != 0 {
+			t.Fatalf("Set*Deadline called %d times, want 0", got)
+		}
+		if tracked.closed.Load() {
+			t.Fatal("conn unexpectedly closed after successful handshake")
+		}
+	})
+
+	t.Run("timeout_closes_conn_and_returns_deadline_exceeded", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		tracked := &noDeadlineTrackConn{Conn: c1}
+		req, err := encodeSocks5Request(mieruconstant.Socks5ConnectCmd, M.ParseSocksaddr("127.0.0.1:80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			// Consume request then stall forever without replying.
+			_, _ = io.ReadFull(c2, make([]byte, len(req)))
+		}()
+		start := time.Now()
+		err = doStandardHandshakeWithTimeout(context.Background(), tracked, req, 40*time.Millisecond)
+		if !errors.Is(err, os.ErrDeadlineExceeded) || !E.IsTimeout(err) {
+			t.Fatalf("stalled handshake err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("stalled handshake took %v", elapsed)
+		}
+		if !tracked.closed.Load() {
+			t.Fatal("expected stalled handshake timeout to close conn")
+		}
+		if got := tracked.setDeadlineCalls.Load(); got != 0 {
+			t.Fatalf("Set*Deadline called %d times, want 0", got)
+		}
+	})
+
+	t.Run("encodeSocks5Request_wire_compat", func(t *testing.T) {
+		dests := []M.Socksaddr{
+			M.SocksaddrFrom(netip.MustParseAddr("198.51.100.1"), 443),
+			M.SocksaddrFrom(netip.MustParseAddr("::ffff:198.51.100.2"), 8080),
+			M.SocksaddrFrom(netip.MustParseAddr("2001:db8::cafe"), 53),
+			M.ParseSocksaddrHostPort("wire.example.test", 8443),
+		}
+		for _, dest := range dests {
+			got, err := encodeSocks5Request(mieruconstant.Socks5ConnectCmd, dest)
+			if err != nil {
+				t.Fatalf("encodeSocks5Request(%v): %v", dest, err)
+			}
+			// Compare byte-for-byte with sing's SocksaddrSerializer reference encoding.
+			ref := buf.NewSize(3 + M.SocksaddrSerializer.AddrPortLen(dest.Unwrap()))
+			_ = ref.WriteByte(mieruconstant.Socks5Version)
+			_ = ref.WriteByte(mieruconstant.Socks5ConnectCmd)
+			_ = ref.WriteByte(0x00)
+			if err := M.SocksaddrSerializer.WriteAddrPort(ref, dest.Unwrap()); err != nil {
+				ref.Release()
+				t.Fatal(err)
+			}
+			want := append([]byte(nil), ref.Bytes()...)
+			ref.Release()
+			if !bytes.Equal(got, want) {
+				t.Fatalf("encodeSocks5Request(%v) = %x, want %x", dest, got, want)
+			}
+			// Also round-trip through readSocks5Request.
+			cmd, parsed, err := readSocks5Request(bytes.NewReader(got))
+			if err != nil || cmd != mieruconstant.Socks5ConnectCmd || parsed != dest.Unwrap() {
+				t.Fatalf("readSocks5Request round-trip = (%d, %v, %v), want (CONNECT, %v, nil)", cmd, parsed, err, dest.Unwrap())
+			}
+		}
+	})
+
+	t.Run("shorter_ctx_deadline_returns_context_deadline_exceeded", func(t *testing.T) {
+		req, err := encodeSocks5Request(mieruconstant.Socks5ConnectCmd, M.ParseSocksaddr("127.0.0.1:80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			c1, c2 := net.Pipe()
+			tracked := &noDeadlineTrackConn{Conn: c1}
+			go func() {
+				_, _ = io.ReadFull(c2, make([]byte, len(req)))
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			err = doStandardHandshakeWithTimeout(ctx, tracked, req, time.Second)
+			cancel()
+			_ = c1.Close()
+			_ = c2.Close()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("shorter ctx deadline err = %v, want context.DeadlineExceeded", err)
+			}
+			if !tracked.closed.Load() {
+				t.Fatal("expected shorter ctx deadline expiry to close conn")
+			}
+			if got := tracked.setDeadlineCalls.Load(); got != 0 {
+				t.Fatalf("Set*Deadline called %d times, want 0", got)
+			}
+		}
+	})
+}
+
+type scriptedCoalesceTimeoutConn struct {
+	net.Conn
+	inFirstRead  chan struct{}
+	releaseFirst chan struct{}
+	mu           sync.Mutex
+	reads        int
+	deadlines    []time.Time
+	payload      []byte
+}
+
+func (c *scriptedCoalesceTimeoutConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	c.reads++
+	attempt := c.reads
+	c.mu.Unlock()
+	if attempt == 1 {
+		close(c.inFirstRead)
+		<-c.releaseFirst
+		return 0, os.ErrDeadlineExceeded
+	}
+	return copy(p, c.payload), nil
+}
+
+func (c *scriptedCoalesceTimeoutConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *scriptedCoalesceTimeoutConn) Close() error { return nil }
+
+func TestMieruBufferedConnConcurrentCoalescedExtensionDuringRead(t *testing.T) {
+	inner := &scriptedCoalesceTimeoutConn{
+		inFirstRead:  make(chan struct{}),
+		releaseFirst: make(chan struct{}),
+		payload:      []byte("after-rearm"),
+	}
+	bc := newMieruBufferedConn(inner)
+	defer bc.Close()
+
+	// Start Read with first deadline T0+40s (not coalesced on entry).
+	t1 := time.Now().Add(40 * time.Second)
+	if err := bc.SetReadDeadline(t1); err != nil {
+		t.Fatal(err)
+	}
+
+	type readResult struct {
+		data string
+		err  error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		bufOut := make([]byte, len(inner.payload))
+		n, err := bc.Read(bufOut)
+		done <- readResult{data: string(bufOut[:n]), err: err}
+	}()
+
+	// Wait until rawRead is actively inside inner.Read (c.reading == true), then
+	// extend deadline to T0+60s so SetReadDeadline coalesces it (leaving
+	// appliedDeadline = T0+40s while pendingDeadline = T0+60s).
+	<-inner.inFirstRead
+	t2 := time.Now().Add(60 * time.Second)
+	if err := bc.SetReadDeadline(t2); err != nil {
+		t.Fatal(err)
+	}
+	inner.mu.Lock()
+	appliedBeforeTimeout := len(inner.deadlines)
+	inner.mu.Unlock()
+	if appliedBeforeTimeout != 1 {
+		t.Fatalf("expected concurrent T0+60s extension to coalesce while reading, got %d SetReadDeadline calls", appliedBeforeTimeout)
+	}
+
+	// Simulate T0+40s expiring: rawRead must detect appliedDeadline < pendingDeadline
+	// under deadlineMu, re-arm inner.SetReadDeadline(t2), and return payload instead
+	// of a premature timeout.
+	close(inner.releaseFirst)
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("Read returned premature error after concurrent coalesced extension: %v", res.err)
+	}
+	if res.data != "after-rearm" {
+		t.Fatalf("Read data = %q, want after-rearm", res.data)
+	}
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	if len(inner.deadlines) != 2 || !inner.deadlines[1].Equal(t2) {
+		t.Fatalf("expected re-arm with extended deadline %v, got %v", t2, inner.deadlines)
+	}
 }

@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -232,16 +231,16 @@ func (o *Outbound) hasActiveMux() bool {
 	return o.active != nil
 }
 
-func (o *Outbound) acquireMux() (*muxInstance, func(), error) {
+func (o *Outbound) acquireMux() (*muxInstance, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
-		return nil, nil, net.ErrClosed
+		return nil, net.ErrClosed
 	}
 	if o.active == nil {
 		mux, err := appctlcommon.NewClientMuxFromProfile(o.profile, o.mieruDialer, o.mieruDialer, o.resolver, o.dnsConfig)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to start mieru client mux: %w", err)
+			return nil, fmt.Errorf("failed to start mieru client mux: %w", err)
 		}
 		muxCtx, muxCancel := context.WithCancel(context.Background())
 		o.active = &muxInstance{
@@ -253,11 +252,7 @@ func (o *Outbound) acquireMux() (*muxInstance, func(), error) {
 	inst := o.active
 	inst.streams++
 	inst.dialWG.Add(1)
-	var doneOnce sync.Once
-	endDial := func() {
-		doneOnce.Do(inst.dialWG.Done)
-	}
-	return inst, endDial, nil
+	return inst, nil
 }
 
 func (o *Outbound) releaseStream(inst *muxInstance, keepSession bool) {
@@ -291,6 +286,34 @@ func (o *Outbound) allowNetwork(network string) bool {
 
 type muxContextKey struct{}
 
+// muxDialContext attaches inst.ctx to ctx without creating a cancelCtx or
+// registering an AfterFunc on warm multiplexed dials; cold underlay dial and
+// DNS lookup paths link cancellation via withMuxCancel.
+type muxDialContext struct {
+	context.Context
+	muxCtx context.Context
+}
+
+func (c *muxDialContext) Value(key any) any {
+	if key == (muxContextKey{}) {
+		return c.muxCtx
+	}
+	return c.Context.Value(key)
+}
+
+func withMuxCancel(ctx context.Context) (context.Context, func()) {
+	muxCtx, ok := ctx.Value(muxContextKey{}).(context.Context)
+	if !ok || muxCtx == nil {
+		return ctx, nil
+	}
+	dialCtx, stopDial := context.WithCancel(ctx)
+	stopLink := context.AfterFunc(muxCtx, stopDial)
+	return dialCtx, func() {
+		stopLink()
+		stopDial()
+	}
+}
+
 func dialCancelErr(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -307,20 +330,19 @@ func (o *Outbound) openSession(ctx context.Context, command byte, destination M.
 		return nil, nil, E.Cause(err, "failed to encode destination address")
 	}
 	keepSession := adapter.KeepSessionFromContext(ctx)
-	inst, endDial, err := o.acquireMux()
+	inst, err := o.acquireMux()
 	if err != nil {
 		return nil, nil, err
 	}
-	dialCtx, stopDial := context.WithCancel(context.WithValue(ctx, muxContextKey{}, inst.ctx))
-	stopLink := context.AfterFunc(inst.ctx, stopDial)
-	rawConn, err := inst.mux.DialContext(dialCtx)
-	stopLink()
-	stopDial()
+	rawConn, err := inst.mux.DialContext(&muxDialContext{
+		Context: ctx,
+		muxCtx:  inst.ctx,
+	})
 	if err == nil && inst.ctx.Err() != nil {
 		_ = rawConn.Close()
 		err = inst.ctx.Err()
 	}
-	endDial()
+	inst.dialWG.Done()
 	if err != nil {
 		o.releaseStream(inst, false)
 		// Upstream mieru Mux.newUnderlay formats dial errors with %v, dropping
@@ -334,19 +356,20 @@ func (o *Outbound) openSession(ctx context.Context, command byte, destination M.
 		}
 		return nil, nil, err
 	}
-	var keepOnRelease atomic.Bool
-	sessionConn := newMieruSessionConn(rawConn, func() {
-		o.releaseStream(inst, keepOnRelease.Load())
-	})
+	sessionConn := newOutboundMieruSessionConn(rawConn, o, inst)
 	if !o.earlyHandshake {
 		if err := doStandardHandshake(ctx, sessionConn, reqBytes); err != nil {
 			_ = sessionConn.Close()
 			return nil, nil, err
 		}
-		keepOnRelease.Store(keepSession)
+		if keepSession {
+			sessionConn.keepOnRelease.Store(true)
+		}
 		return sessionConn, nil, nil
 	}
-	keepOnRelease.Store(keepSession)
+	if keepSession {
+		sessionConn.keepOnRelease.Store(true)
+	}
 	return sessionConn, reqBytes, nil
 }
 
@@ -438,7 +461,11 @@ func (r *mieruResolver) LookupIP(ctx context.Context, network, host string) ([]n
 	default:
 		return nil, net.UnknownNetworkError(network)
 	}
-	lookupCtx := log.ContextWithOverrideLevel(adapter.ContextForMultiplexSession(ctx), log.LevelDebug)
+	lookupCtx, stopCancel := withMuxCancel(ctx)
+	if stopCancel != nil {
+		defer stopCancel()
+	}
+	lookupCtx = log.ContextWithOverrideLevel(adapter.ContextForMultiplexSession(lookupCtx), log.LevelDebug)
 	addresses, err := r.router.Lookup(lookupCtx, host, options)
 	if err != nil {
 		return nil, err
@@ -491,6 +518,10 @@ type mieruDialer struct {
 }
 
 func (md *mieruDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx, stopCancel := withMuxCancel(ctx)
+	if stopCancel != nil {
+		defer stopCancel()
+	}
 	if md.multiplexEnabled {
 		ctx = adapter.ContextForMultiplexSession(ctx)
 	}
@@ -510,6 +541,10 @@ func (md *mieruDialer) DialContext(ctx context.Context, network, address string)
 }
 
 func (md *mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr string) (net.PacketConn, error) {
+	ctx, stopCancel := withMuxCancel(ctx)
+	if stopCancel != nil {
+		defer stopCancel()
+	}
 	if md.multiplexEnabled {
 		ctx = adapter.ContextForMultiplexSession(ctx)
 	}

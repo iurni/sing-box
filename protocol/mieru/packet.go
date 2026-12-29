@@ -34,42 +34,131 @@ const (
 	mieruFrameTrailerLen = 1 // 0xff
 	mieruSocks5HeaderLen = 3 // RSV (2 bytes) + FRAG (1 byte)
 	mieruMaxFrameLen     = 65535
+
+	// readDeadlineCoalesceMinRemaining is the minimum remaining time on an
+	// already-applied socket read deadline before we skip pushing a later
+	// far-future deadline (e.g. mieru's 60-120s per-segment readOneSegment
+	// timeout). Shorter, zero, expired, or first deadlines are always
+	// propagated immediately.
+	readDeadlineCoalesceMinRemaining = 30 * time.Second
 )
+
+var monotonicBase = time.Now()
 
 func isUnsupportedDeadlineErr(err error) bool {
 	return errors.Is(err, os.ErrInvalid) || errors.Is(err, errors.ErrUnsupported)
 }
 
-func deadlineToUnixNano(t time.Time) int64 {
+// deadlineToMonoNano converts a deadline to nanoseconds relative to
+// monotonicBase, returning 0 when t is zero (no deadline). Any non-zero
+// deadline that lands on monotonicBase itself is mapped to -1 so it is
+// treated as expired rather than conflated with the zero sentinel.
+func deadlineToMonoNano(t time.Time) int64 {
 	if t.IsZero() {
 		return 0
 	}
-	ns := t.UnixNano()
+	ns := int64(t.Sub(monotonicBase))
 	if ns == 0 {
-		return 1
+		return -1
 	}
 	return ns
 }
 
-type readerFunc func(p []byte) (int, error)
+// shouldCoalesceReadDeadline reports whether an already-applied read deadline
+// can safely satisfy requested without mutating the underlying socket timer.
+// It never coalesces the first deadline, a zero deadline, an expired deadline,
+// a shorter deadline, or any deadline with less than
+// readDeadlineCoalesceMinRemaining (or half of requested's remaining window)
+// left on the applied deadline.
+func shouldCoalesceReadDeadline(hasApplied bool, applied, requested time.Time) bool {
+	if !hasApplied || applied.IsZero() || requested.IsZero() {
+		return false
+	}
+	if applied.After(requested) {
+		return false
+	}
+	remaining := time.Until(applied)
+	if remaining < readDeadlineCoalesceMinRemaining {
+		return false
+	}
+	return remaining >= requested.Sub(applied)
+}
 
-func (f readerFunc) Read(p []byte) (int, error) {
-	return f(p)
+type udpAddrPortReader interface {
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+}
+
+type udpAddrPortWriter interface {
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+}
+
+func unwrapUDPAddrPortReader(conn any) udpAddrPortReader {
+	for conn != nil {
+		if r, ok := conn.(udpAddrPortReader); ok {
+			return r
+		}
+		ru, ok := conn.(N.ReaderWithUpstream)
+		if !ok || !ru.ReaderReplaceable() {
+			return nil
+		}
+		if ur, ok := conn.(N.WithUpstreamReader); ok {
+			conn = ur.UpstreamReader()
+			continue
+		}
+		if u, ok := conn.(common.WithUpstream); ok {
+			conn = u.Upstream()
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
+func unwrapUDPAddrPortWriter(conn any) udpAddrPortWriter {
+	for conn != nil {
+		if w, ok := conn.(udpAddrPortWriter); ok {
+			return w
+		}
+		wu, ok := conn.(N.WriterWithUpstream)
+		if !ok || !wu.WriterReplaceable() {
+			return nil
+		}
+		if uw, ok := conn.(N.WithUpstreamWriter); ok {
+			conn = uw.UpstreamWriter()
+			continue
+		}
+		if u, ok := conn.(common.WithUpstream); ok {
+			conn = u.Upstream()
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
+type mieruBufferedRawReader struct {
+	conn *mieruBufferedConn
+}
+
+func (r *mieruBufferedRawReader) Read(p []byte) (int, error) {
+	return r.conn.rawRead(p)
 }
 
 // mieruBufferedConn wraps a TCP underlay net.Conn with a 64 KiB read buffer
-// and lazy read-deadline propagation. mieru's StreamUnderlay.readOneSegment
-// otherwise performs 3-4 unbuffered io.ReadFull calls (metadata, prefix
-// padding, payload, suffix padding) and toggles SetReadDeadline twice per
-// segment, causing excessive tiny WSARecv syscalls and timer churn on Windows.
+// and lazy, coalesced read-deadline propagation. mieru's
+// StreamUnderlay.readOneSegment otherwise performs 3-4 unbuffered io.ReadFull
+// calls (metadata, prefix padding, payload, suffix padding) and toggles
+// SetReadDeadline twice per segment, causing excessive tiny WSARecv syscalls
+// and timer churn on Windows and Android.
 type mieruBufferedConn struct {
 	net.Conn
 	readConn     net.Conn
 	needDeadline bool
+	rawReader    mieruBufferedRawReader
 	reader       *bufio.Reader
 
 	dead             atomic.Bool
-	deadlineUnixNano atomic.Int64
+	deadlineMonoNano atomic.Int64
 	deadlineMu       sync.Mutex
 	reading          bool
 	pendingDeadline  time.Time
@@ -88,7 +177,8 @@ func newMieruBufferedConn(conn net.Conn) net.Conn {
 		readConn:     readConn,
 		needDeadline: needDeadline,
 	}
-	c.reader = bufio.NewReaderSize(readerFunc(c.rawRead), mieruStreamReadBufferSize)
+	c.rawReader.conn = c
+	c.reader = bufio.NewReaderSize(&c.rawReader, mieruStreamReadBufferSize)
 	return c
 }
 
@@ -96,72 +186,107 @@ func (c *mieruBufferedConn) Read(p []byte) (int, error) {
 	if c.dead.Load() {
 		return 0, net.ErrClosed
 	}
-	if dl := c.deadlineUnixNano.Load(); dl != 0 && time.Now().UnixNano() >= dl {
-		return 0, os.ErrDeadlineExceeded
+	if c.reader.Buffered() > 0 || len(p) == 0 {
+		if dl := c.deadlineMonoNano.Load(); dl != 0 && int64(time.Since(monotonicBase)) >= dl {
+			return 0, os.ErrDeadlineExceeded
+		}
 	}
 	return c.reader.Read(p)
 }
 
 func (c *mieruBufferedConn) rawRead(p []byte) (int, error) {
-	c.deadlineMu.Lock()
-	if c.dead.Load() {
-		c.deadlineMu.Unlock()
-		return 0, net.ErrClosed
-	}
-	if dl := c.deadlineUnixNano.Load(); dl != 0 && time.Now().UnixNano() >= dl {
-		c.deadlineMu.Unlock()
-		return 0, os.ErrDeadlineExceeded
-	}
-	if !c.hasApplied || !c.pendingDeadline.Equal(c.appliedDeadline) {
+	forceApply := false
+	for {
+		c.deadlineMu.Lock()
+		if c.dead.Load() {
+			c.deadlineMu.Unlock()
+			return 0, net.ErrClosed
+		}
 		dl := c.pendingDeadline
-		if err := c.readConn.SetReadDeadline(dl); err != nil {
-			// Match upstream mieru's common.SetReadTimeout: detours without
-			// read-deadline support (ws/grpc/h2/ssh) return os.ErrInvalid /
-			// errors.ErrUnsupported. Lazily wrap in deadline.NewConn so future
-			// deadlines (such as drainAfterError) still fire cleanly.
-			if !isUnsupportedDeadlineErr(err) {
-				c.deadlineMu.Unlock()
-				return 0, err
+		coalesced := false
+		needApply := false
+		if !c.hasApplied || forceApply {
+			needApply = true
+		} else if !dl.Equal(c.appliedDeadline) {
+			if shouldCoalesceReadDeadline(c.hasApplied, c.appliedDeadline, dl) {
+				coalesced = true
+			} else {
+				needApply = true
 			}
-			if c.readConn == c.Conn {
-				c.readConn = deadline.NewConn(c.Conn)
-				c.needDeadline = true
-				_ = c.readConn.SetReadDeadline(dl)
+		}
+		if !coalesced && !dl.IsZero() && time.Until(dl) <= 0 {
+			c.deadlineMu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		if needApply {
+			if err := c.readConn.SetReadDeadline(dl); err != nil {
+				// Match upstream mieru's common.SetReadTimeout: detours without
+				// read-deadline support (ws/grpc/h2/ssh) return os.ErrInvalid /
+				// errors.ErrUnsupported. Lazily wrap in deadline.NewConn so future
+				// deadlines (such as drainAfterError) still fire cleanly.
+				if !isUnsupportedDeadlineErr(err) {
+					c.deadlineMu.Unlock()
+					return 0, err
+				}
+				if c.readConn == c.Conn {
+					c.readConn = deadline.NewConn(c.Conn)
+					c.needDeadline = true
+					_ = c.readConn.SetReadDeadline(dl)
+					c.appliedDeadline = dl
+					c.hasApplied = true
+				}
+			} else {
 				c.appliedDeadline = dl
 				c.hasApplied = true
 			}
-		} else {
-			c.appliedDeadline = dl
-			c.hasApplied = true
 		}
-	}
-	readConn := c.readConn
-	c.reading = true
-	c.deadlineMu.Unlock()
+		readConn := c.readConn
+		c.reading = true
+		c.deadlineMu.Unlock()
 
-	n, err := readConn.Read(p)
+		n, err := readConn.Read(p)
 
-	c.deadlineMu.Lock()
-	c.reading = false
-	c.deadlineMu.Unlock()
-	if err != nil && E.IsTimeout(err) {
-		// Upstream mieru's stderror.IsTimeout uses direct err.(net.Error)
-		// without errors.As; normalize wrapped detour timeout errors.
-		return n, os.ErrDeadlineExceeded
+		c.deadlineMu.Lock()
+		c.reading = false
+		retry := false
+		if n == 0 && err != nil && E.IsTimeout(err) && !c.dead.Load() &&
+			c.hasApplied && !c.appliedDeadline.IsZero() && !c.pendingDeadline.IsZero() &&
+			c.appliedDeadline.Before(c.pendingDeadline) && time.Until(c.pendingDeadline) > 0 {
+			// Either this read skipped SetReadDeadline or a concurrent
+			// SetReadDeadline coalesced a later deadline while reading; re-arm
+			// to the exact pendingDeadline and continue waiting.
+			retry = true
+		}
+		c.deadlineMu.Unlock()
+		if retry {
+			forceApply = true
+			continue
+		}
+		if err != nil && E.IsTimeout(err) {
+			// Upstream mieru's stderror.IsTimeout uses direct err.(net.Error)
+			// without errors.As; normalize wrapped detour timeout errors.
+			return n, os.ErrDeadlineExceeded
+		}
+		return n, err
 	}
-	return n, err
 }
 
 func (c *mieruBufferedConn) SetReadDeadline(t time.Time) error {
-	expired := !t.IsZero() && !t.After(time.Now())
+	if c.dead.Load() {
+		return nil
+	}
 	c.deadlineMu.Lock()
 	if c.dead.Load() {
 		c.deadlineMu.Unlock()
 		return nil
 	}
-	c.deadlineUnixNano.Store(deadlineToUnixNano(t))
+	c.deadlineMonoNano.Store(deadlineToMonoNano(t))
 	c.pendingDeadline = t
-	if c.reading || expired {
+	if c.reading {
+		if shouldCoalesceReadDeadline(c.hasApplied, c.appliedDeadline, t) {
+			c.deadlineMu.Unlock()
+			return nil
+		}
 		err := c.readConn.SetReadDeadline(t)
 		if err == nil {
 			c.appliedDeadline = t
@@ -177,7 +302,7 @@ func (c *mieruBufferedConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *mieruBufferedConn) SetDeadline(t time.Time) error {
-	expired := !t.IsZero() && !t.After(time.Now())
+	expired := !t.IsZero() && time.Until(t) <= 0
 	c.deadlineMu.Lock()
 	if expired {
 		// Upstream mieru's StreamUnderlay.Close() calls SetDeadline(time.Now())
@@ -186,7 +311,7 @@ func (c *mieruBufferedConn) SetDeadline(t time.Time) error {
 		// before t.done closes.
 		c.dead.Store(true)
 	}
-	c.deadlineUnixNano.Store(deadlineToUnixNano(t))
+	c.deadlineMonoNano.Store(deadlineToMonoNano(t))
 	c.pendingDeadline = t
 	var err error
 	unsupported := false
@@ -251,10 +376,16 @@ func (c *mieruBufferedConn) Upstream() any {
 // an alternate resolved IP.
 type mieruUDPClientPacketConn struct {
 	net.PacketConn
-	readConn     net.PacketConn
-	needDeadline bool
-	deadlineMu   sync.Mutex
-	reading      bool
+	readConn        net.PacketConn
+	readAddrPort    udpAddrPortReader
+	writeAddrPort   udpAddrPortWriter
+	needDeadline    bool
+	deadlineMu      sync.Mutex
+	closed          bool
+	reading         bool
+	pendingDeadline time.Time
+	appliedDeadline time.Time
+	hasApplied      bool
 
 	expectedUDP *net.UDPAddr
 	expectedAP  netip.AddrPort
@@ -268,56 +399,116 @@ func newMieruUDPClientPacketConn(conn net.PacketConn, expected, actual netip.Add
 	actual = netip.AddrPortFrom(actual.Addr().Unmap(), actual.Port())
 	needDeadline := deadline.NeedAdditionalReadDeadline(conn)
 	readConn := conn
+	var readAddrPort udpAddrPortReader
 	if needDeadline {
 		readConn = deadline.NewPacketConn(singbufio.NewPacketConn(conn))
+	} else {
+		readAddrPort = unwrapUDPAddrPortReader(conn)
 	}
 	return &mieruUDPClientPacketConn{
-		PacketConn:   conn,
-		readConn:     readConn,
-		needDeadline: needDeadline,
-		expectedUDP:  net.UDPAddrFromAddrPort(expected),
-		expectedAP:   expected,
-		actualUDP:    net.UDPAddrFromAddrPort(actual),
-		actualAP:     actual,
-		translate:    expected != actual,
+		PacketConn:    conn,
+		readConn:      readConn,
+		readAddrPort:  readAddrPort,
+		writeAddrPort: unwrapUDPAddrPortWriter(conn),
+		needDeadline:  needDeadline,
+		expectedUDP:   net.UDPAddrFromAddrPort(expected),
+		expectedAP:    expected,
+		actualUDP:     net.UDPAddrFromAddrPort(actual),
+		actualAP:      actual,
+		translate:     expected != actual,
 	}
 }
 
 func (c *mieruUDPClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	c.deadlineMu.Lock()
-	readConn := c.readConn
-	c.reading = true
-	c.deadlineMu.Unlock()
+	for {
+		c.deadlineMu.Lock()
+		readConn := c.readConn
+		readAddrPort := c.readAddrPort
+		c.reading = true
+		c.deadlineMu.Unlock()
 
-	n, addr, err := readConn.ReadFrom(p)
-
-	c.deadlineMu.Lock()
-	c.reading = false
-	c.deadlineMu.Unlock()
-	if err != nil {
-		if E.IsTimeout(err) {
-			return n, addr, os.ErrDeadlineExceeded
+		var (
+			n    int
+			addr net.Addr
+			ap   netip.AddrPort
+			err  error
+		)
+		if readAddrPort != nil {
+			n, ap, err = readAddrPort.ReadFromUDPAddrPort(p)
+		} else {
+			n, addr, err = readConn.ReadFrom(p)
 		}
-		return n, addr, err
+
+		c.deadlineMu.Lock()
+		c.reading = false
+		retry := false
+		if !c.closed && n == 0 && err != nil && E.IsTimeout(err) && c.hasApplied && !c.pendingDeadline.IsZero() && c.appliedDeadline.Before(c.pendingDeadline) && time.Until(c.pendingDeadline) > 0 {
+			if setErr := c.readConn.SetReadDeadline(c.pendingDeadline); setErr == nil {
+				c.appliedDeadline = c.pendingDeadline
+				retry = true
+			}
+		}
+		c.deadlineMu.Unlock()
+		if retry {
+			continue
+		}
+		if err != nil {
+			if E.IsTimeout(err) {
+				return n, addr, os.ErrDeadlineExceeded
+			}
+			return n, addr, err
+		}
+		if readAddrPort != nil {
+			if !ap.IsValid() {
+				return n, nil, nil
+			}
+			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+			if c.translate && ap == c.actualAP {
+				return n, c.expectedUDP, nil
+			}
+			if ap == c.expectedAP {
+				return n, c.expectedUDP, nil
+			}
+			return n, net.UDPAddrFromAddrPort(ap), nil
+		}
+		if addr == nil {
+			return n, nil, nil
+		}
+		sa := M.SocksaddrFromNet(addr).Unwrap()
+		if !sa.IsIP() {
+			return n, addr, nil
+		}
+		ap = sa.AddrPort()
+		if c.translate && ap == c.actualAP {
+			return n, c.expectedUDP, nil
+		}
+		if ap == c.expectedAP {
+			return n, c.expectedUDP, nil
+		}
+		return n, net.UDPAddrFromAddrPort(ap), nil
 	}
-	if addr == nil {
-		return n, nil, nil
-	}
-	sa := M.SocksaddrFromNet(addr).Unwrap()
-	if !sa.IsIP() {
-		return n, addr, nil
-	}
-	ap := sa.AddrPort()
-	if c.translate && ap == c.actualAP {
-		return n, c.expectedUDP, nil
-	}
-	if ap == c.expectedAP {
-		return n, c.expectedUDP, nil
-	}
-	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
 func (c *mieruUDPClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writeAddrPort != nil && addr != nil {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok {
+			if udpAddr != nil && udpAddr.Port >= 0 && udpAddr.Port <= 65535 {
+				if ap := udpAddr.AddrPort(); ap.IsValid() {
+					ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+					if c.translate && ap == c.expectedAP {
+						return c.writeAddrPort.WriteToUDPAddrPort(p, c.actualAP)
+					}
+					return c.writeAddrPort.WriteToUDPAddrPort(p, ap)
+				}
+			}
+		} else if sa := M.SocksaddrFromNet(addr).Unwrap(); sa.IsIP() {
+			ap := sa.AddrPort()
+			if c.translate && ap == c.expectedAP {
+				return c.writeAddrPort.WriteToUDPAddrPort(p, c.actualAP)
+			}
+			return c.writeAddrPort.WriteToUDPAddrPort(p, ap)
+		}
+	}
 	if c.translate && addr != nil {
 		sa := M.SocksaddrFromNet(addr).Unwrap()
 		if sa.IsIP() && sa.AddrPort() == c.expectedAP {
@@ -328,19 +519,34 @@ func (c *mieruUDPClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error)
 }
 
 func (c *mieruUDPClientPacketConn) SetReadDeadline(t time.Time) error {
-	expired := !t.IsZero() && !t.After(time.Now())
 	c.deadlineMu.Lock()
+	if c.closed {
+		c.deadlineMu.Unlock()
+		return net.ErrClosed
+	}
+	c.pendingDeadline = t
+	if shouldCoalesceReadDeadline(c.hasApplied, c.appliedDeadline, t) {
+		c.deadlineMu.Unlock()
+		return nil
+	}
 	err := c.readConn.SetReadDeadline(t)
 	needClose := false
-	if isUnsupportedDeadlineErr(err) {
+	if err == nil {
+		c.appliedDeadline = t
+		c.hasApplied = true
+	} else if isUnsupportedDeadlineErr(err) {
 		if !c.reading && c.readConn == c.PacketConn {
 			// Lazily wrap deadline-less UDP detours (e.g., ws/grpc/h2) in
-			// deadline.NewPacketConn so PacketUnderlay's 10s readOneSegment
+			// deadline.NewPacketConn so PacketUnderlay's readOneSegment
 			// timeout fires cleanly and sessionCleanTicker runs while idle.
 			c.readConn = deadline.NewPacketConn(singbufio.NewPacketConn(c.PacketConn))
+			c.readAddrPort = nil
 			c.needDeadline = true
-			_ = c.readConn.SetReadDeadline(t)
-		} else if expired && c.reading {
+			if wrapErr := c.readConn.SetReadDeadline(t); wrapErr == nil {
+				c.appliedDeadline = t
+				c.hasApplied = true
+			}
+		} else if !t.IsZero() && time.Until(t) <= 0 && c.reading {
 			needClose = true
 		}
 		err = nil
@@ -367,11 +573,15 @@ func (c *mieruUDPClientPacketConn) SetDeadline(t time.Time) error {
 func (c *mieruUDPClientPacketConn) Close() error {
 	err := c.PacketConn.Close()
 	c.deadlineMu.Lock()
+	c.closed = true
+	c.pendingDeadline = time.Time{}
+	c.appliedDeadline = time.Time{}
+	c.hasApplied = false
 	readConn := c.readConn
-	c.deadlineMu.Unlock()
 	if readConn != c.PacketConn {
 		_ = readConn.SetReadDeadline(time.Time{})
 	}
+	c.deadlineMu.Unlock()
 	return err
 }
 
@@ -458,7 +668,7 @@ func (c *mieruPacketConn) ReaderOverhead() int {
 	return mieruSocks5HeaderLen + M.MaxSocksaddrLength + mieruFrameTrailerLen
 }
 
-func (c *mieruPacketConn) ensureEarlyResponseRead() error {
+func (c *mieruPacketConn) ensureEarlyResponseRead(r *bufio.Reader) error {
 	if c.earlyReq == nil || c.respRead.Load() {
 		return c.resp.headerErr
 	}
@@ -467,7 +677,7 @@ func (c *mieruPacketConn) ensureEarlyResponseRead() error {
 	if c.respRead.Load() {
 		return c.resp.headerErr
 	}
-	if err := c.resp.readFrom(c.reader); err != nil {
+	if err := c.resp.readFrom(r); err != nil {
 		if c.resp.done {
 			c.respRead.Store(true)
 		}
@@ -477,13 +687,40 @@ func (c *mieruPacketConn) ensureEarlyResponseRead() error {
 	return nil
 }
 
-func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	if err = c.ensureEarlyResponseRead(); err != nil {
-		return M.Socksaddr{}, err
+func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	return c.readPacket(c.reader, buffer)
+}
+
+func (c *mieruPacketConn) readPacket(r *bufio.Reader, buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	if c.earlyReq != nil {
+		if err = c.ensureEarlyResponseRead(r); err != nil {
+			return M.Socksaddr{}, err
+		}
+	}
+	// Fast path: when cleanly at a frame boundary and the entire framed
+	// datagram is already buffered in bufio.Reader, parse the SOCKS5 header
+	// directly in place and copy only the UDP payload into buffer.
+	if c.partialHeaderLen == 0 && c.partialBody == nil && r.Buffered() >= mieruFrameHeaderLen {
+		if hdr, peekErr := r.Peek(mieruFrameHeaderLen); peekErr == nil && hdr[0] == mieruPacketPrefix {
+			frameLen := int(binary.BigEndian.Uint16(hdr[1:3]))
+			frameTotal := mieruFrameHeaderLen + frameLen + mieruFrameTrailerLen
+			if r.Buffered() >= frameTotal {
+				if frame, frameErr := r.Peek(frameTotal); frameErr == nil && frame[frameTotal-1] == mieruPacketSuffix {
+					if dest, hdrLen, parseErr := parseMieruSocks5UDPHeaderBytes(frame[mieruFrameHeaderLen : mieruFrameHeaderLen+frameLen]); parseErr == nil {
+						payload := frame[mieruFrameHeaderLen+hdrLen : mieruFrameHeaderLen+frameLen]
+						if len(payload) <= buffer.FreeLen() {
+							copy(buffer.Extend(len(payload)), payload)
+							_, _ = r.Discard(frameTotal)
+							return dest, nil
+						}
+					}
+				}
+			}
+		}
 	}
 	for c.partialHeaderLen < mieruFrameHeaderLen {
 		var n int
-		n, err = c.reader.Read(c.partialHeader[c.partialHeaderLen:])
+		n, err = r.Read(c.partialHeader[c.partialHeaderLen:])
 		c.partialHeaderLen += n
 		if c.partialHeaderLen == mieruFrameHeaderLen {
 			break
@@ -504,7 +741,7 @@ func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksadd
 	if c.partialBody != nil {
 		for len(c.partialBody) < totalLen {
 			var n int
-			n, err = c.reader.Read(c.partialBody[len(c.partialBody):totalLen])
+			n, err = r.Read(c.partialBody[len(c.partialBody):totalLen])
 			c.partialBody = c.partialBody[:len(c.partialBody)+n]
 			if len(c.partialBody) == totalLen {
 				break
@@ -530,7 +767,7 @@ func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksadd
 		read := 0
 		for read < totalLen {
 			var n int
-			n, err = c.reader.Read(raw[read:])
+			n, err = r.Read(raw[read:])
 			read += n
 			if read == totalLen {
 				break
@@ -560,7 +797,7 @@ func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksadd
 	read := 0
 	for read < totalLen {
 		var n int
-		n, err = c.reader.Read(raw[read:])
+		n, err = r.Read(raw[read:])
 		read += n
 		if read == totalLen {
 			break
@@ -599,60 +836,65 @@ func copyParsedMieruUDPPayload(dst, src *buf.Buffer) (M.Socksaddr, error) {
 }
 
 func parseMieruSocks5UDPHeader(buffer *buf.Buffer) (M.Socksaddr, error) {
-	b := buffer.Bytes()
+	dest, headerLen, err := parseMieruSocks5UDPHeaderBytes(buffer.Bytes())
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	buffer.Advance(headerLen)
+	return dest, nil
+}
+
+func parseMieruSocks5UDPHeaderBytes(b []byte) (M.Socksaddr, int, error) {
 	if len(b) < mieruSocks5HeaderLen+1 {
-		return M.Socksaddr{}, fmt.Errorf("packet size %d is too short to hold UDP associate header", len(b))
+		return M.Socksaddr{}, 0, fmt.Errorf("packet size %d is too short to hold UDP associate header", len(b))
 	}
 	if b[0] != 0x00 || b[1] != 0x00 {
-		return M.Socksaddr{}, E.New("invalid UDP header")
+		return M.Socksaddr{}, 0, E.New("invalid UDP header")
 	}
 	if b[2] != 0x00 {
-		return M.Socksaddr{}, E.New("UDP fragment is not supported")
+		return M.Socksaddr{}, 0, E.New("UDP fragment is not supported")
 	}
 	switch b[3] {
 	case mieruconstant.Socks5IPv4Address:
 		const headerLen = mieruSocks5HeaderLen + 1 + 4 + 2
 		if len(b) < headerLen {
-			return M.Socksaddr{}, io.ErrUnexpectedEOF
+			return M.Socksaddr{}, 0, io.ErrUnexpectedEOF
 		}
 		dest := M.Socksaddr{
 			Addr: netip.AddrFrom4([4]byte(b[4:8])),
 			Port: binary.BigEndian.Uint16(b[8:10]),
 		}
-		buffer.Advance(headerLen)
-		return dest, nil
+		return dest, headerLen, nil
 	case mieruconstant.Socks5IPv6Address:
 		const headerLen = mieruSocks5HeaderLen + 1 + 16 + 2
 		if len(b) < headerLen {
-			return M.Socksaddr{}, io.ErrUnexpectedEOF
+			return M.Socksaddr{}, 0, io.ErrUnexpectedEOF
 		}
 		dest := M.Socksaddr{
 			Addr: netip.AddrFrom16([16]byte(b[4:20])).Unmap(),
 			Port: binary.BigEndian.Uint16(b[20:22]),
 		}
-		buffer.Advance(headerLen)
-		return dest, nil
+		return dest, headerLen, nil
 	case mieruconstant.Socks5FQDNAddress:
 		if len(b) < mieruSocks5HeaderLen+2 {
-			return M.Socksaddr{}, io.ErrUnexpectedEOF
+			return M.Socksaddr{}, 0, io.ErrUnexpectedEOF
 		}
 		fqdnLen := int(b[4])
 		headerLen := mieruSocks5HeaderLen + 2 + fqdnLen + 2
 		if len(b) < headerLen {
-			return M.Socksaddr{}, io.ErrUnexpectedEOF
+			return M.Socksaddr{}, 0, io.ErrUnexpectedEOF
 		}
 		if fqdnLen == 0 {
-			return M.Socksaddr{}, E.New("empty socks5 UDP domain name")
+			return M.Socksaddr{}, 0, E.New("empty socks5 UDP domain name")
 		}
 		port := binary.BigEndian.Uint16(b[5+fqdnLen : headerLen])
 		dest := M.ParseSocksaddrHostPort(string(b[5:5+fqdnLen]), port).Unwrap()
 		if !dest.IsValid() {
-			return M.Socksaddr{}, E.New("invalid socks5 UDP destination")
+			return M.Socksaddr{}, 0, E.New("invalid socks5 UDP destination")
 		}
-		buffer.Advance(headerLen)
-		return dest, nil
+		return dest, headerLen, nil
 	default:
-		return M.Socksaddr{}, fmt.Errorf("unsupported socks5 UDP address type: %d", b[3])
+		return M.Socksaddr{}, 0, fmt.Errorf("unsupported socks5 UDP address type: %d", b[3])
 	}
 }
 
@@ -701,12 +943,13 @@ func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 		return c.reqErr
 	}
 
-	buffer = N.ReadWaitOptions{FrontHeadroom: frameFrontLen, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
-	defer buffer.Release()
-
+	if frameFrontLen > buffer.Start() || mieruFrameTrailerLen > buffer.FreeLen() {
+		buffer = N.ReadWaitOptions{FrontHeadroom: frameFrontLen, RearHeadroom: mieruFrameTrailerLen}.Copy(buffer)
+	}
 	writeSocks5UDPFrameHeader(buffer.ExtendHeader(frameFrontLen), frameLen, destination)
-	common.Must(buffer.WriteByte(mieruPacketSuffix))
+	buffer.Extend(1)[0] = mieruPacketSuffix
 	_, err := c.Conn.Write(buffer.Bytes())
+	buffer.Release()
 	return err
 }
 

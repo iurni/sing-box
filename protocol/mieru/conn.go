@@ -56,12 +56,17 @@ func translateMieruError(err error) error {
 //   - optionally notifies an onClose hook once for outbound stream ref-counting
 type mieruSessionConn struct {
 	net.Conn
-	readDeadlineMu  sync.Mutex
-	readDeadline    time.Time
-	writeDeadlineMu sync.Mutex
-	writeDeadline   time.Time
-	closeOnce       sync.Once
-	onClose         func()
+	readDeadlineMu   sync.Mutex
+	readDeadline     time.Time
+	hasReadDeadline  atomic.Bool
+	writeDeadlineMu  sync.Mutex
+	writeDeadline    time.Time
+	hasWriteDeadline atomic.Bool
+	closeOnce        sync.Once
+	onClose          func()
+	releaseOutbound  *Outbound
+	releaseInst      *muxInstance
+	keepOnRelease    atomic.Bool
 }
 
 var (
@@ -77,32 +82,50 @@ func newMieruSessionConn(conn net.Conn, onClose func()) *mieruSessionConn {
 	}
 }
 
-func (c *mieruSessionConn) Read(p []byte) (int, error) {
-	c.readDeadlineMu.Lock()
-	dl := c.readDeadline
-	if !dl.IsZero() && !time.Now().Before(dl) {
-		c.readDeadlineMu.Unlock()
-		return 0, os.ErrDeadlineExceeded
+func newOutboundMieruSessionConn(conn net.Conn, out *Outbound, inst *muxInstance) *mieruSessionConn {
+	return &mieruSessionConn{
+		Conn:            conn,
+		releaseOutbound: out,
+		releaseInst:     inst,
 	}
-	_ = c.Conn.SetReadDeadline(dl)
-	c.readDeadlineMu.Unlock()
+}
+
+func (c *mieruSessionConn) Read(p []byte) (int, error) {
+	if c.hasReadDeadline.Load() {
+		c.readDeadlineMu.Lock()
+		dl := c.readDeadline
+		if !dl.IsZero() && time.Until(dl) <= 0 {
+			c.readDeadlineMu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		_ = c.Conn.SetReadDeadline(dl)
+		c.readDeadlineMu.Unlock()
+	}
 
 	n, err := c.Conn.Read(p)
-	return n, translateMieruError(err)
+	if err != nil {
+		return n, translateMieruError(err)
+	}
+	return n, nil
 }
 
 func (c *mieruSessionConn) Write(p []byte) (int, error) {
-	c.writeDeadlineMu.Lock()
-	dl := c.writeDeadline
-	if !dl.IsZero() && !time.Now().Before(dl) {
+	if c.hasWriteDeadline.Load() {
+		c.writeDeadlineMu.Lock()
+		dl := c.writeDeadline
+		if !dl.IsZero() && time.Until(dl) <= 0 {
+			c.writeDeadlineMu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		_ = c.Conn.SetWriteDeadline(dl)
 		c.writeDeadlineMu.Unlock()
-		return 0, os.ErrDeadlineExceeded
 	}
-	_ = c.Conn.SetWriteDeadline(dl)
-	c.writeDeadlineMu.Unlock()
 
 	n, err := c.Conn.Write(p)
-	return n, translateMieruError(err)
+	if err != nil {
+		return n, translateMieruError(err)
+	}
+	return n, nil
 }
 
 func (c *mieruSessionConn) ReadBuffer(buffer *buf.Buffer) error {
@@ -132,7 +155,16 @@ func (c *mieruSessionConn) SetDeadline(t time.Time) error {
 func (c *mieruSessionConn) SetReadDeadline(t time.Time) error {
 	c.readDeadlineMu.Lock()
 	c.readDeadline = t
+	if !t.IsZero() {
+		c.hasReadDeadline.Store(true)
+		err := c.Conn.SetReadDeadline(t)
+		c.readDeadlineMu.Unlock()
+		return err
+	}
 	err := c.Conn.SetReadDeadline(t)
+	if err == nil {
+		c.hasReadDeadline.Store(false)
+	}
 	c.readDeadlineMu.Unlock()
 	return err
 }
@@ -140,18 +172,32 @@ func (c *mieruSessionConn) SetReadDeadline(t time.Time) error {
 func (c *mieruSessionConn) SetWriteDeadline(t time.Time) error {
 	c.writeDeadlineMu.Lock()
 	c.writeDeadline = t
+	if !t.IsZero() {
+		c.hasWriteDeadline.Store(true)
+		err := c.Conn.SetWriteDeadline(t)
+		c.writeDeadlineMu.Unlock()
+		return err
+	}
 	err := c.Conn.SetWriteDeadline(t)
+	if err == nil {
+		c.hasWriteDeadline.Store(false)
+	}
 	c.writeDeadlineMu.Unlock()
 	return err
 }
 
 func (c *mieruSessionConn) Close() error {
 	err := c.Conn.Close()
-	c.closeOnce.Do(func() {
-		if c.onClose != nil {
-			c.onClose()
-		}
-	})
+	if c.releaseOutbound != nil || c.onClose != nil {
+		c.closeOnce.Do(func() {
+			if c.releaseOutbound != nil {
+				c.releaseOutbound.releaseStream(c.releaseInst, c.keepOnRelease.Load())
+			}
+			if c.onClose != nil {
+				c.onClose()
+			}
+		})
+	}
 	return err
 }
 
@@ -192,17 +238,12 @@ func encodeSocks5Request(command byte, destination M.Socksaddr) ([]byte, error) 
 	if destination.IsDomain() && len(destination.Fqdn) > 255 {
 		return nil, fmt.Errorf("destination domain name exceeds 255 bytes")
 	}
-	b := buf.NewSize(3 + M.SocksaddrSerializer.AddrPortLen(destination))
-	defer b.Release()
-	common.Must(
-		b.WriteByte(mieruconstant.Socks5Version),
-		b.WriteByte(command),
-		b.WriteByte(0x00),
-	)
-	if err := M.SocksaddrSerializer.WriteAddrPort(b, destination); err != nil {
-		return nil, err
-	}
-	return append([]byte(nil), b.Bytes()...), nil
+	req := make([]byte, 3+socks5AddrPortLen(destination))
+	req[0] = mieruconstant.Socks5Version
+	req[1] = command
+	req[2] = 0x00
+	writeSocks5AddrPort(req[3:], destination)
+	return req, nil
 }
 
 // socks5ResponseReader incrementally reads and validates a SOCKS5 reply so that
@@ -297,25 +338,67 @@ func (r *socks5ResponseReader) readFrom(reader io.Reader) error {
 }
 
 func doStandardHandshake(ctx context.Context, conn net.Conn, reqBytes []byte) error {
-	deadline := time.Now().Add(defaultHandshakeTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
-	stopped := false
-	defer func() {
-		if !stopped {
-			stop()
-		}
-	}()
-	if err := conn.SetDeadline(deadline); err != nil {
+	return doStandardHandshakeWithTimeout(ctx, conn, reqBytes, defaultHandshakeTimeout)
+}
+
+func doStandardHandshakeWithTimeout(ctx context.Context, conn net.Conn, reqBytes []byte, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	armTimer := true
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(ctxDeadline)
+		if remaining <= 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return context.DeadlineExceeded
+		}
+		if remaining < timeout {
+			if ctx.Done() != nil {
+				// Let context.AfterFunc enforce the caller's shorter deadline so
+				// expiry deterministically returns context.DeadlineExceeded without
+				// a redundant timer racing against ctx cancellation.
+				armTimer = false
+			} else {
+				timeout = remaining
+			}
+		}
+	}
+	var timedOut atomic.Bool
+	var timer *time.Timer
+	timerStopped := true
+	if armTimer {
+		timer = time.AfterFunc(timeout, func() {
+			timedOut.Store(true)
+			_ = conn.Close()
+		})
+		timerStopped = false
+		defer func() {
+			if !timerStopped {
+				timer.Stop()
+			}
+		}()
+	}
+	var stopCtx func() bool
+	ctxStopped := true
+	if ctx.Done() != nil {
+		stopCtx = context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+		ctxStopped = false
+		defer func() {
+			if !ctxStopped {
+				stopCtx()
+			}
+		}()
 	}
 	if _, err := conn.Write(reqBytes); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
+		}
+		if timedOut.Load() {
+			return fmt.Errorf("failed to write socks5 connection request to the server: %w", os.ErrDeadlineExceeded)
 		}
 		return fmt.Errorf("failed to write socks5 connection request to the server: %w", err)
 	}
@@ -324,16 +407,31 @@ func doStandardHandshake(ctx context.Context, conn net.Conn, reqBytes []byte) er
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		if timedOut.Load() {
+			return fmt.Errorf("failed to read socks5 connection response from the server: %w", os.ErrDeadlineExceeded)
+		}
 		return fmt.Errorf("failed to read socks5 connection response from the server: %w", err)
 	}
-	stopped = true
-	if !stop() {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	if timer != nil {
+		timerStopped = true
+		if !timer.Stop() {
+			_ = conn.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return os.ErrDeadlineExceeded
 		}
-		return context.Canceled
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if stopCtx != nil {
+		ctxStopped = true
+		if !stopCtx() {
+			_ = conn.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return context.Canceled
+		}
+	}
 	return nil
 }
 
@@ -539,14 +637,11 @@ func writeSocks5SuccessResponse(w io.Writer) error {
 	return err
 }
 
-// readSocks5AddrPort strictly parses a SOCKS5 address+port from r, always
-// consuming the 2-byte port on FQDN addresses and rejecting empty domains.
-func readSocks5AddrPort(r io.Reader) (M.Socksaddr, error) {
-	var atyp [1]byte
-	if _, err := io.ReadFull(r, atyp[:]); err != nil {
-		return M.Socksaddr{}, err
-	}
-	switch atyp[0] {
+// readSocks5AddrPort strictly parses a SOCKS5 address+port from r given an
+// already-read address type, always consuming the 2-byte port on FQDN addresses
+// and rejecting empty domains.
+func readSocks5AddrPortWithATYP(r io.Reader, atyp byte) (M.Socksaddr, error) {
+	switch atyp {
 	case mieruconstant.Socks5IPv4Address:
 		var b [6]byte
 		if _, err := io.ReadFull(r, b[:]); err != nil {
@@ -585,22 +680,26 @@ func readSocks5AddrPort(r io.Reader) (M.Socksaddr, error) {
 		}
 		return dest, nil
 	default:
-		return M.Socksaddr{}, fmt.Errorf("unsupported socks5 address type: %d", atyp[0])
+		return M.Socksaddr{}, fmt.Errorf("unsupported socks5 address type: %d", atyp)
 	}
 }
 
 // readSocks5Request reads a SOCKS5 CONNECT or UDP ASSOCIATE request from an
 // inbound mieru session and returns the command and unwrapped destination.
 func readSocks5Request(r io.Reader) (command byte, destination M.Socksaddr, err error) {
-	var header [3]byte
-	if _, err = io.ReadFull(r, header[:]); err != nil {
+	var header [4]byte
+	var n int
+	if n, err = io.ReadFull(r, header[:]); err != nil {
+		if n > 0 && header[0] != mieruconstant.Socks5Version {
+			return 0, M.Socksaddr{}, fmt.Errorf("invalid socks5 version: %d", header[0])
+		}
 		return 0, M.Socksaddr{}, err
 	}
 	if header[0] != mieruconstant.Socks5Version {
 		return 0, M.Socksaddr{}, fmt.Errorf("invalid socks5 version: %d", header[0])
 	}
 	command = header[1]
-	destination, err = readSocks5AddrPort(r)
+	destination, err = readSocks5AddrPortWithATYP(r, header[3])
 	if err != nil {
 		return 0, M.Socksaddr{}, err
 	}
@@ -615,6 +714,27 @@ func socks5AddrPortLen(destination M.Socksaddr) int {
 		return 1 + 16 + 2
 	}
 	return 1 + 1 + len(destination.Fqdn) + 2
+}
+
+func writeSocks5AddrPort(dst []byte, destination M.Socksaddr) {
+	if destination.IsIPv4() {
+		dst[0] = mieruconstant.Socks5IPv4Address
+		a4 := destination.Addr.As4()
+		copy(dst[1:5], a4[:])
+		binary.BigEndian.PutUint16(dst[5:7], destination.Port)
+		return
+	}
+	if destination.IsIPv6() {
+		dst[0] = mieruconstant.Socks5IPv6Address
+		a16 := destination.Addr.As16()
+		copy(dst[1:17], a16[:])
+		binary.BigEndian.PutUint16(dst[17:19], destination.Port)
+		return
+	}
+	dst[0] = mieruconstant.Socks5FQDNAddress
+	dst[1] = byte(len(destination.Fqdn))
+	copy(dst[2:2+len(destination.Fqdn)], destination.Fqdn)
+	binary.BigEndian.PutUint16(dst[2+len(destination.Fqdn):4+len(destination.Fqdn)], destination.Port)
 }
 
 // writeSocks5UDPFrameHeader encodes the 3-byte mieru UDP frame header, 3-byte
