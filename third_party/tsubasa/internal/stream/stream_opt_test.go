@@ -126,7 +126,7 @@ func TestStreamReadDeadlineReuseAndImmediateExpiry(t *testing.T) {
 	}
 }
 
-func TestDatagramQueueCompactionAndReapFastPath(t *testing.T) {
+func TestDatagramQueueCompaction(t *testing.T) {
 	c := New(Config{
 		Client: true,
 		Send:   func(uint8, []byte, bool) error { return nil },
@@ -137,12 +137,10 @@ func TestDatagramQueueCompactionAndReapFastPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if c.closingStreams.Load() != 0 {
-		t.Fatalf("active stream unexpectedly marked closing: %d", c.closingStreams.Load())
-	}
+	defer s.Close()
 
-	// Push/pop > 500 datagrams with an ongoing backlog so both empty-reset and
-	// half-compaction branches execute in order.
+	// Push/pop 500 datagrams with an ongoing backlog of 40 so both
+	// half-compaction and empty-reset branches execute in order.
 	for i := range 500 {
 		pkt := []byte{byte(i >> 8), byte(i)}
 		s.pushDatagram(pkt)
@@ -166,10 +164,4 @@ func TestDatagramQueueCompactionAndReapFastPath(t *testing.T) {
 		t.Fatalf("dgIn not reset to 0 after drain: head=%d len=%d", s.dgInHead, len(s.dgIn))
 	}
 	s.mu.Unlock()
-
-	// Closing/resetting must increment closingStreams and allow reap().
-	s.Reset(1)
-	if c.closingStreams.Load() == 0 {
-		t.Fatal("expected closingStreams > 0 after Reset")
-	}
 }

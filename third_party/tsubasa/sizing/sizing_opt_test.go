@@ -66,13 +66,13 @@ func TestPlanIntoMatchesPlanAndZeroAllocs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf [8]Chunk
 			for _, n := range tc.sizes {
-				want, errW := tc.params.Plan(n)
-				got, errG := tc.params.PlanInto(buf[:0], n)
+				want, errW := tc.params.Plan(nil, n)
+				got, errG := tc.params.Plan(buf[:0], n)
 				if (errW != nil) != (errG != nil) {
-					t.Fatalf("size %d: Plan err=%v PlanInto err=%v", n, errW, errG)
+					t.Fatalf("size %d: Plan(nil) err=%v Plan(buf) err=%v", n, errW, errG)
 				}
 				if !slices.Equal(want, got) {
-					t.Fatalf("size %d: Plan=%+v PlanInto=%+v", n, want, got)
+					t.Fatalf("size %d: Plan(nil)=%+v Plan(buf)=%+v", n, want, got)
 				}
 			}
 		})
@@ -81,12 +81,12 @@ func TestPlanIntoMatchesPlanAndZeroAllocs(t *testing.T) {
 	p := Params{Overhead: 24, DataHdr: 4, FragHdr: 10, MaxWire: 1452, Policy: Auto}
 	allocs := testing.AllocsPerRun(200, func() {
 		var buf [2]Chunk
-		chunks, err := p.PlanInto(buf[:0], 1024)
+		chunks, err := p.Plan(buf[:0], 1024)
 		if err != nil || len(chunks) != 1 {
 			t.Fatalf("unexpected result: len=%d err=%v", len(chunks), err)
 		}
 	})
 	if allocs > 0 {
-		t.Fatalf("PlanInto single-chunk allocs = %.1f, want 0", allocs)
+		t.Fatalf("Plan single-chunk allocs = %.1f, want 0", allocs)
 	}
 }

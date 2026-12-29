@@ -28,26 +28,12 @@ const (
 	spellSpan    = 10 * time.Second
 )
 
-// reads312 is Config.Reads312 (cached once per Conn.run turn).
-func (c *Conn) reads312() bool {
-	if c.capsSet {
-		return c.turn312
-	}
-	return c.cfg.Reads312 != nil && c.cfg.Reads312()
-}
+// reads312 is Config.Reads312.
+func (c *Conn) reads312() bool { return c.cfg.Reads312 != nil && c.cfg.Reads312() }
 
 // reads310 is Config.Reads310, which one that Reads312 does as well.
 func (c *Conn) reads310() bool {
-	if c.capsSet {
-		return c.turn310
-	}
 	return c.reads312() || c.cfg.Reads310 != nil && c.cfg.Reads310()
-}
-
-func (c *Conn) refreshCaps() {
-	c.turn312 = c.cfg.Reads312 != nil && c.cfg.Reads312()
-	c.turn310 = c.turn312 || (c.cfg.Reads310 != nil && c.cfg.Reads310())
-	c.capsSet = true
 }
 
 // briefWaits says whether a datagram, or a repair of some, is next to go.
@@ -55,11 +41,11 @@ func (c *Conn) briefWaits() bool {
 	if len(c.supply) > 0 && c.supply[0].brief {
 		return true
 	}
-	if !c.reads312() || !c.dgWait.Load() {
+	if !c.reads312() {
 		return false
 	}
 	c.mu.Lock()
-	waits := len(c.dgOut) > c.dgOutHead
+	waits := len(c.dgOut) > 0
 	c.mu.Unlock()
 	return waits && !c.pastSpan()
 }

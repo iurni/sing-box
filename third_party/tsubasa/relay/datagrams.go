@@ -57,15 +57,13 @@ func (d *datagrams) SendDatagrams(ps [][]byte) error {
 		case size <= 0 || len(p) > 255*size:
 			continue // lost: there is no session, or it is longer than any
 		}
-		var id byte
-		for {
-			if id = byte(d.n.Add(1)); id != 0 {
-				break
-			}
+		n := byte(d.n.Add(1))
+		if n == 0 {
+			n = byte(d.n.Add(1))
 		}
 		count := (len(p) + size - 1) / size
 		for i := range count {
-			o.add(p[i*size:min((i+1)*size, len(p))], id, byte(i), byte(count))
+			o.add(p[i*size:min((i+1)*size, len(p))], n, byte(i), byte(count))
 		}
 	}
 	err := d.s.SendDatagrams(o.each)

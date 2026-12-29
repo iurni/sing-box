@@ -6,12 +6,6 @@ package relay
 
 import "net"
 
-type clientBatchWriter struct{}
-
-func newClientBatchWriter(*net.UDPConn) *clientBatchWriter { return nil }
-
-func (*clientBatchWriter) write([][]byte) error { return nil }
-
 type serverPacketReader struct {
 	conn packetWire
 	buf  []byte

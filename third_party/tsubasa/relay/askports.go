@@ -30,7 +30,7 @@ import (
 // case in a hundred; of the best of four 78 and 147, and of eight 69 and 94.
 //
 // To one address it is the same handshake from each port, and of its pieces (crypto,
-// pieces.go) each has as many as the server needs, others than the rest: the server makes one
+// pieces.go) each has as many as the server needs or more, others than the rest: the server makes one
 // session of it, and answers at each port that it comes from. One that does not know of
 // pieces answers the first alone. To another address it is another, for the server sees
 // another client there; the session that nobody comes to ends by itself.
@@ -49,6 +49,16 @@ const (
 type outlet interface {
 	ask(*crypto.Initiator) error
 	more(*crypto.Initiator) error // of one that is answered in part
+}
+
+// perPort is how many beats of a handshake go from the ith of several ports: as many as the server needs, and of
+// thirds, of which there are fewer to lose, one more or two.
+func perPort(init *crypto.Initiator, i int) int {
+	n := init.Pieces()
+	if init.Thirds() {
+		n += 2 - i%2
+	}
+	return n
 }
 
 // say sends n more datagrams of a handshake.
@@ -73,24 +83,27 @@ type oneWire struct{ wireConn }
 
 func (w oneWire) ask(init *crypto.Initiator) error {
 	n := init.Pieces()
-	if n > 1 {
+	switch {
+	case init.Thirds():
+		n = 3*n + mrand.IntN(3)
+	case n > 1:
 		n = 2*n + mrand.IntN(5)
 	}
 	return say(w, init, n)
 }
 
-func (w oneWire) more(init *crypto.Initiator) error { return say(w, init, init.Pieces()) }
+func (w oneWire) more(init *crypto.Initiator) error { return say(w, init, perPort(init, 0)) }
 
 // several is the flows that a handshake goes out on, as one wire.
 type several struct {
-	to        []*net.UDPAddr
-	on        []wireConn
-	hosts     []outlet // each of the addresses in to, by all the flows there are to it
-	won       *oneHost // the one that has made the session
-	heard     chan heard
-	quiet     chan struct{} // closed when nobody listens to them any more
-	quietOnce sync.Once
-	ears      sync.WaitGroup
+	to    []*net.UDPAddr
+	on    []wireConn
+	hosts []outlet // each of the addresses in to, by all the flows there are to it
+	won   *oneHost // the one that has made the session
+	heard chan heard
+	quiet chan struct{} // closed when nobody listens to them any more
+	qonce sync.Once
+	ears  sync.WaitGroup
 
 	said bool
 	by   []int // how much was heard on each
@@ -99,6 +112,10 @@ type several struct {
 
 	until atomic.Pointer[time.Time] // when Read gives up, and
 	moved chan struct{}             // that it is another time
+}
+
+func (f *several) stopQuiet() {
+	f.qonce.Do(func() { close(f.quiet) })
 }
 
 type heard struct {
@@ -163,14 +180,14 @@ func (h *oneHost) best() []int {
 }
 
 func (h *oneHost) ask(init *crypto.Initiator) error {
-	for _, i := range h.flows {
+	for k, i := range h.flows {
 		if h.of.said {
 			time.Sleep(mrand.N(askGap))
 		}
 		if h.of.said = true; len(h.of.heard) > 0 {
 			break
 		}
-		if err := say(h.of.on[i], init, init.Pieces()); err != nil {
+		if err := say(h.of.on[i], init, perPort(init, k)); err != nil {
 			h.of.err = err
 			_ = h.of.on[i].SetReadDeadline(time.Unix(1, 0)) // it is of no use: its listener says so
 		}
@@ -179,7 +196,7 @@ func (h *oneHost) ask(init *crypto.Initiator) error {
 }
 
 func (h *oneHost) more(init *crypto.Initiator) error {
-	return say(h.of.on[h.best()[0]], init, init.Pieces())
+	return say(h.of.on[h.best()[0]], init, perPort(init, 0))
 }
 
 func (f *several) Read(b []byte) (int, error) {
@@ -219,7 +236,7 @@ func (f *several) SetReadDeadline(t time.Time) error {
 }
 
 func (f *several) Close() error {
-	f.quietOnce.Do(func() { close(f.quiet) })
+	f.stopQuiet()
 	for _, c := range f.on {
 		_ = c.Close()
 	}
@@ -235,7 +252,7 @@ type askedFlow struct {
 // keep closes all but the best n of those to the host that has made the session, and gives
 // them, the best first.
 func (f *several) keep(n int) (kept []askedFlow) {
-	f.quietOnce.Do(func() { close(f.quiet) })
+	f.stopQuiet()
 	best := f.won.best()
 	best = best[:min(max(n, 1), len(best))]
 	for i, c := range f.on {

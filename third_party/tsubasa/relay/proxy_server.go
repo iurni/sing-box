@@ -92,8 +92,10 @@ func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
 	if shut || c.currentLink() == nil {
 		return
 	}
+	s := c.cfg()
+	c.joins.anew()
 	if c.moveFlows() {
-		now, mtu, err := c.cfg.wayOut(c.currentServer())
+		now, mtu, err := s.wayOut(c.currentServer())
 		c.mu.Lock()
 		if err == nil && now != nil {
 			c.wayOut = now
@@ -105,7 +107,7 @@ func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
 		c.mu.Unlock()
 		if l != nil {
 			if err == nil && mtu > 0 {
-				l.Fits(c.cfg.on(false).longest(mtu, six))
+				l.Fits(s.on(false).longest(mtu, six))
 			}
 			c.size(l, tun, false)
 		}
@@ -114,10 +116,10 @@ func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
 	c.mu.Lock()
 	idx := c.serverIdx
 	c.mu.Unlock()
-	d := c.dialServerContext(ctx, idx, nil)
+	d := c.dialServerContext(ctx, s, idx, nil)
 	if d.err != nil {
 		if ctx == nil || ctx.Err() == nil {
-			c.cfg.logf("interface update reconnect: %v", d.err)
+			s.logf("interface update reconnect: %v", d.err)
 		}
 		return
 	}
@@ -131,7 +133,8 @@ func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
 }
 
 func (c *Client) fitMTU(l *link.Link, tun wireConn) {
-	_, mtu, err := c.cfg.wayOut(c.currentServer())
+	s := c.cfg()
+	_, mtu, err := s.wayOut(c.currentServer())
 	if err != nil || mtu <= 0 {
 		return
 	}
@@ -143,7 +146,7 @@ func (c *Client) fitMTU(l *link.Link, tun wireConn) {
 	c.mtu = mtu
 	six := c.shorter
 	c.mu.Unlock()
-	l.Fits(c.cfg.on(false).longest(mtu, six))
+	l.Fits(s.on(false).longest(mtu, six))
 	c.size(l, tun, false)
 }
 
@@ -203,24 +206,27 @@ func unwrapUDPConn(conn net.Conn, target *net.UDPAddr) (udp *net.UDPConn, canDir
 }
 
 // batchSock wraps a connected *net.UDPConn (or sing-box wrapped net.Conn) with
-// optional Linux sendmmsg / UDP_SEGMENT GSO batch sending and UDP_GRO eligibility.
+// unified Linux/Windows GSO batch sending via upstream sockRuns / batchWriter
+// and Linux UDP_GRO eligibility.
 type batchSock struct {
 	net.Conn
 	udp            *net.UDPConn
-	batch          *clientBatchWriter
+	runs           *sockRuns
 	canDirectRead  bool
 	canDirectWrite bool
 }
 
-func newBatchSock(conn net.Conn, udp *net.UDPConn, canDirectRead, canDirectWrite bool) wireConn {
-	var bw *clientBatchWriter
+func newBatchSock(conn net.Conn, udp *net.UDPConn, canDirectRead, canDirectWrite bool, j *joins) wireConn {
+	var runs *sockRuns
 	if canDirectWrite && udp != nil {
-		bw = newClientBatchWriter(udp)
+		if w := newBatchWriter(udp, j); w != nil {
+			runs = &sockRuns{w: w}
+		}
 	}
 	return &batchSock{
 		Conn:           conn,
 		udp:            udp,
-		batch:          bw,
+		runs:           runs,
 		canDirectRead:  canDirectRead && udp != nil,
 		canDirectWrite: canDirectWrite && udp != nil,
 	}
@@ -256,142 +262,11 @@ func (s *batchSock) Write(p []byte) (n int, err error) {
 	return n, err
 }
 
-func (s *batchSock) writeBatch(pkts [][]byte) error {
-	if s.batch != nil {
-		return s.batch.write(pkts)
+func (s *batchSock) writeAll(ds [][]byte) bool {
+	if s.runs == nil || len(ds) <= 1 {
+		return false
 	}
-	for _, p := range pkts {
-		if _, err := s.Write(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type batchSender interface {
-	writeBatch(pkts [][]byte) error
-}
-
-func (m *multiWire) pathFor(p []byte) *pathWire {
-	pw := m.paths[0].Load()
-	if len(p) >= 12 && p[0]|p[1]|p[2]|p[3] != 0 {
-		if q := int(p[4] & 0x7f); q < len(m.paths) {
-			if x := m.paths[q].Load(); x != nil {
-				pw = x
-			}
-		}
-	}
-	return pw
-}
-
-// writeOneHeadroom writes a single sealed packet with wrapRoom bytes of leading
-// headroom (pkt = b[wrapRoom:]) using in-place obfuscation/look wrapping.
-func writeOneHeadroom(w wireConn, b []byte) error {
-	switch t := w.(type) {
-	case *multiWire:
-		pw := t.pathFor(b[wrapRoom:])
-		return writeOneHeadroom(pw.w, b)
-	case plainWire:
-		return writeOneHeadroom(t.c, b)
-	case *shapedWire:
-		_, err := t.c.Write(t.s.WrapIn(b, wrapRoom))
-		return err
-	case *lookFlow:
-		return t.writeOneHeadroom(b)
-	}
-	_, err := w.Write(b[wrapRoom:])
-	return err
-}
-
-// writeBatchPath writes a batch of sealed packets (each having wrapRoom bytes
-// of leading headroom: pkt = buf[wrapRoom:end]) using in-place obfuscation /
-// look wrapping and Linux UDP GSO / sendmmsg when available.
-func writeBatchPath(w wireConn, pkts [][]byte) error {
-	if len(pkts) == 0 {
-		return nil
-	}
-	switch t := w.(type) {
-	case *multiWire:
-		for i := 0; i < len(pkts); {
-			pw := t.pathFor(pkts[i][wrapRoom:])
-			j := i + 1
-			for j < len(pkts) && t.pathFor(pkts[j][wrapRoom:]) == pw {
-				j++
-			}
-			if err := writeBatchPath(pw.w, pkts[i:j]); err != nil {
-				return err
-			}
-			i = j
-		}
-		return nil
-	case plainWire:
-		return writeBatchPath(t.c, pkts)
-	case *shapedWire:
-		if bs, ok := t.c.(batchSender); ok {
-			for i, b := range pkts {
-				pkts[i] = t.s.WrapIn(b, wrapRoom)
-			}
-			return bs.writeBatch(pkts)
-		}
-	case *lookFlow:
-		return t.writeBatchHeadroom(pkts)
-	case batchSender:
-		for i, b := range pkts {
-			pkts[i] = b[wrapRoom:]
-		}
-		return t.writeBatch(pkts)
-	}
-	for _, b := range pkts {
-		if _, err := w.Write(b[wrapRoom:]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (f *lookFlow) writeOneHeadroom(b []byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed {
-		return net.ErrClosed
-	}
-	if !f.crossed() {
-		if err := f.comeBack(); err != nil {
-			return err
-		}
-	}
-	c := f.cur.Load()
-	if c != nil && c.hello == nil {
-		_, err := c.c.Write(c.s.WrapIn(b, wrapRoom))
-		return err
-	}
-	return f.put(b[wrapRoom:])
-}
-
-func (f *lookFlow) writeBatchHeadroom(pkts [][]byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed {
-		return net.ErrClosed
-	}
-	if !f.crossed() {
-		if err := f.comeBack(); err != nil {
-			return err
-		}
-	}
-	c := f.cur.Load()
-	if c != nil && c.hello == nil {
-		if bs, ok := c.c.(batchSender); ok {
-			for i, b := range pkts {
-				pkts[i] = c.s.WrapIn(b, wrapRoom)
-			}
-			return bs.writeBatch(pkts)
-		}
-	}
-	for _, b := range pkts {
-		if err := f.put(b[wrapRoom:]); err != nil {
-			return err
-		}
-	}
-	return nil
+	s.runs.mu.Lock()
+	defer s.runs.mu.Unlock()
+	return s.runs.w.write(ds, nil, false) == nil
 }

@@ -9,7 +9,7 @@ import (
 )
 
 // whenSlow is the page that says what streams take and how to tell.
-const whenSlow = "https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow"
+const whenSlow = "https://github.com/sagernet/sing-box/third_party/tsubasa/blob/main/docs/setups.md#when-it-is-slow"
 
 // WarnPackets says that TCP is carried as packets, why, and what to do about
 // it: to the process's own log, which no option turns off, and in red on a

@@ -91,9 +91,9 @@ func addSymbol(dst, p []byte, c byte) {
 // long as the longest. An empty one adds nothing.
 func combine(dst []byte, src [][]byte, coeffs []byte) {
 	var lens []int
-	if best != nil && best.group > 0 {
-		var rest bool
-		lens, rest = lengths(src, len(dst))
+	if best != nil && best.one && len(src) >= best.few {
+		seen, n, rest := lengths4(src, len(dst))
+		lens = seen[:n]
 		for _, l := range lens {
 			sumBy([][]byte{dst}, src, [][]byte{coeffs}, wide(l+symLenHdr), l)
 		}
@@ -152,8 +152,7 @@ func (s *Sent) Add(p []byte, now time.Time) uint64 {
 	return s.next - 1
 }
 
-// AddCopy is Add that copies p into a ring-owned buffer (reusing the slot's
-// backing array once warmed up) so the caller may immediately reuse p.
+// AddCopy records a copy of p reusing the evicted ring slot backing array when possible.
 func (s *Sent) AddCopy(p []byte, now time.Time) uint64 {
 	if s.ring == nil {
 		s.first, s.ring = s.next, make([]sentPacket, 64)

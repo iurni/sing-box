@@ -30,15 +30,13 @@ type groConn struct {
 // coalesced is c, reading datagrams together where the kernel can.
 func coalesced(c wireConn) wireConn {
 	var udp *net.UDPConn
-	switch v := c.(type) {
+	switch t := c.(type) {
 	case sock:
-		udp = v.UDPConn
+		udp = t.UDPConn
 	case *batchSock:
-		if v.canDirectRead {
-			udp = v.udp
+		if t.canDirectRead {
+			udp = t.udp
 		}
-	default:
-		return c
 	}
 	if udp == nil {
 		return c
@@ -73,14 +71,9 @@ func (g *groConn) Read(p []byte) (int, error) {
 	return copy(p, d), nil
 }
 
-func (g *groConn) writeBatch(pkts [][]byte) error {
-	if bs, ok := g.wireConn.(batchSender); ok {
-		return bs.writeBatch(pkts)
+func (g *groConn) writeAll(ds [][]byte) bool {
+	if w, ok := g.wireConn.(interface{ writeAll([][]byte) bool }); ok {
+		return w.writeAll(ds)
 	}
-	for _, p := range pkts {
-		if _, err := g.wireConn.Write(p); err != nil {
-			return err
-		}
-	}
-	return nil
+	return false
 }

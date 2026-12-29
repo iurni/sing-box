@@ -3,7 +3,6 @@
 package relay
 
 import (
-	"context"
 	"math"
 	mrand "math/rand/v2"
 	"net"
@@ -176,19 +175,19 @@ const tcpSays = 45 * time.Second
 
 // beat is how long a silence the next keepalive ends.
 func (c *Client) beat() time.Duration {
-	switch own := c.keepalive >= 15*time.Second; { // the default, and not one a short-lived translator needs
-	case own && c.cfg.lookQUIC():
+	switch own := c.cfg().keepalive >= 15*time.Second; { // the default, and not one a short-lived translator needs
+	case own && c.cfg().lookQUIC():
 		return flowSays
-	case own && c.cfg.lookSegments():
+	case own && c.cfg().lookSegments():
 		return tcpSays
 	}
-	return jittered(c.keepalive)
+	return jittered(c.cfg().keepalive)
 }
 
 // streamBeat is the same for the pings of open streams, 0 for none: the session's keepalives do
 // for a server that counts them.
 func (c *Client) streamBeat() time.Duration {
-	if l := c.currentLink(); c.keepalive > 0 && l != nil && l.PeerAnnounced(crypto.CapBack) {
+	if l := c.currentLink(); c.cfg().keepalive > 0 && l != nil && l.PeerAnnounced(crypto.CapBack) {
 		return 0
 	}
 	return time.Duration((0.7 + 0.3*mrand.Float64()) * float64(streamKeepalive))
@@ -204,7 +203,7 @@ func (c *Client) heardAt() (at time.Time) {
 
 // mayRest reports whether nothing is open in the session l, and its flows may end.
 func (c *Client) mayRest(l *link.Link) bool {
-	if l == nil || !c.cfg.Rests || len(c.flows()) == 0 || !l.Has(crypto.CapBack|crypto.CapStream) || c.exchanging() {
+	if l == nil || !c.cfg().Rests || len(c.flows()) == 0 || !l.Has(crypto.CapBack|crypto.CapStream) || c.exchanging() {
 		return false
 	}
 	c.streamMu.Lock()
@@ -215,7 +214,7 @@ func (c *Client) mayRest(l *link.Link) bool {
 
 // flows is the session's, if they are such as end and come back; nil if not.
 func (c *Client) flows() []*lookFlow {
-	if !c.cfg.lookQUIC() {
+	if !c.cfg().lookQUIC() {
 		return nil
 	}
 	c.mu.Lock()
@@ -251,7 +250,7 @@ const enoughForAll = 100 << 10
 // first that streams put there, and streams choose. Once one answers they go by those there are
 // (link.FlowsEnd), and the others are left until there is something for them to carry.
 func (c *Client) tendFlows(l *link.Link) {
-	if l == nil || c.cfg.paths() == 1 {
+	if l == nil || c.cfg().paths() == 1 {
 		return
 	}
 	all := c.flows()
@@ -339,31 +338,30 @@ func (c *Client) restStreams() {
 	c.streamMu.Lock()
 	defer c.streamMu.Unlock()
 	if cs := c.streams; cs != nil && cs.conn.Streams() == 0 {
-		c.setStreamsLocked(nil)
+		c.streams = nil
 		cs.conn.Drop()
 	}
 }
 
 // lost makes a new session in place of l, which the server does not have any more.
-func (c *Client) lost(ctx context.Context, l *link.Link) {
-	if ctx != nil && ctx.Err() != nil {
-		return
-	}
+func (c *Client) lost(l *link.Link) {
 	c.hsMu.Lock()
-	if c.shut || c.currentLink() != l {
+	ctx := c.ctx
+	if c.shut || (ctx != nil && ctx.Err() != nil) || c.currentLink() != l {
 		c.hsMu.Unlock()
 		return // already shut down or there is another already
 	}
+	s := c.cfg()
 	c.mu.Lock()
 	idx := c.serverIdx
 	c.mu.Unlock()
 	c.hsMu.Unlock()
 
-	c.cfg.logf("the server has not kept session %d: a new one", l.ID())
-	d := c.dialServerContext(ctx, idx, nil)
+	s.logf("the server has not kept session %d: a new one", l.ID())
+	d := c.dialServerContext(ctx, s, idx, nil)
 	if d.err != nil {
 		if ctx == nil || ctx.Err() == nil {
-			c.cfg.logf("reconnect: %v", d.err)
+			s.logf("reconnect: %v", d.err)
 		}
 		return
 	}
