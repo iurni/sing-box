@@ -695,3 +695,159 @@ func TestOutboundPacketConnCloseWaitsAndDrains(t *testing.T) {
 	default:
 	}
 }
+
+type deadlineMockDatagramFlow struct {
+	ch            chan []byte
+	closed        chan struct{}
+	once          sync.Once
+	mu            sync.Mutex
+	deadline      time.Time
+	deadlineCalls atomic.Int32
+}
+
+func newDeadlineMockDatagramFlow() *deadlineMockDatagramFlow {
+	return &deadlineMockDatagramFlow{
+		ch:     make(chan []byte, 64),
+		closed: make(chan struct{}),
+	}
+}
+
+func (f *deadlineMockDatagramFlow) SendDatagram([]byte) error { return nil }
+
+func (f *deadlineMockDatagramFlow) ReadDatagram() ([]byte, error) {
+	f.mu.Lock()
+	dl := f.deadline
+	f.mu.Unlock()
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if !dl.IsZero() {
+		wait := time.Until(dl)
+		if wait <= 0 {
+			return nil, os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+	select {
+	case pkt := <-f.ch:
+		return pkt, nil
+	case <-timerCh:
+		return nil, os.ErrDeadlineExceeded
+	case <-f.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (f *deadlineMockDatagramFlow) SetReadDeadline(t time.Time) error {
+	f.deadlineCalls.Add(1)
+	f.mu.Lock()
+	f.deadline = t
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *deadlineMockDatagramFlow) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
+
+func TestOutboundPacketConnLazyIdleDeadline(t *testing.T) {
+	pc := newOutboundPacketConn(nil, 120*time.Millisecond, nil)
+	defer pc.Close()
+
+	dest := M.ParseSocksaddr("1.1.1.1:53")
+	flow := newDeadlineMockDatagramFlow()
+	entry := &udpFlowEntry{flow: flow}
+	entry.lastUsed.Store(time.Now().UnixNano())
+
+	pc.mu.Lock()
+	pc.flows[dest] = entry
+	pc.flowWG.Add(1)
+	pc.mu.Unlock()
+	go pc.readFlowLoop(dest, entry)
+
+	// Send 20 packets within one timeout window: SetReadDeadline must be called once, not per packet.
+	for range 20 {
+		flow.ch <- []byte("ping")
+		b := buf.NewPacket()
+		_, err := pc.ReadPacket(b)
+		if err != nil {
+			b.Release()
+			t.Fatalf("ReadPacket: %v", err)
+		}
+		if string(b.Bytes()) != "ping" {
+			b.Release()
+			t.Fatalf("payload = %q, want ping", string(b.Bytes()))
+		}
+		b.Release()
+	}
+	if calls := flow.deadlineCalls.Load(); calls != 1 {
+		t.Fatalf("SetReadDeadline calls = %d, want 1", calls)
+	}
+
+	// Keep the flow active across the initial 120ms deadline via periodic packets.
+	time.Sleep(70 * time.Millisecond)
+	flow.ch <- []byte("alive")
+	b := buf.NewPacket()
+	if _, err := pc.ReadPacket(b); err != nil {
+		b.Release()
+		t.Fatalf("ReadPacket alive: %v", err)
+	}
+	b.Release()
+
+	// Simulate a backward NTP wall-clock step (lastUsed appears 1h in the future):
+	// readFlowLoop must clamp idle to 0, re-anchor lastUsed, and still expire after udpTimeout.
+	entry.lastUsed.Store(time.Now().Add(time.Hour).UnixNano())
+
+	// Wait for genuine idle (clamped re-arm + udpTimeout) and confirm flow is cleaned up.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		pc.mu.RLock()
+		_, exists := pc.flows[dest]
+		pc.mu.RUnlock()
+		if !exists {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("idle UDP flow was not cleaned up after udpTimeout")
+}
+
+func TestStreamConnExtendedBuffers(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	sc := newStreamConn(c1, M.ParseSocksaddr("127.0.0.1:443"), nil)
+	done := make(chan error, 1)
+	go func() {
+		var tmp [32]byte
+		n, err := c2.Read(tmp[:])
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = c2.Write(tmp[:n])
+		done <- err
+	}()
+
+	wb := buf.NewSize(32)
+	_, _ = wb.Write([]byte("extended-conn"))
+	if err := sc.WriteBuffer(wb); err != nil {
+		t.Fatalf("WriteBuffer: %v", err)
+	}
+
+	rb := buf.NewSize(32)
+	defer rb.Release()
+	if err := sc.ReadBuffer(rb); err != nil {
+		t.Fatalf("ReadBuffer: %v", err)
+	}
+	if string(rb.Bytes()) != "extended-conn" {
+		t.Fatalf("ReadBuffer = %q, want %q", string(rb.Bytes()), "extended-conn")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("peer error: %v", err)
+	}
+}
+

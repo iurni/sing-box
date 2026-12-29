@@ -7,6 +7,8 @@ package relay
 import (
 	"errors"
 	"net"
+	"net/netip"
+	"slices"
 	"sync"
 
 	"golang.org/x/net/ipv4"
@@ -107,7 +109,8 @@ func (b *clientBatchWriter) send(bufs [][]byte, gso bool) error {
 		m := ipv4.Message{Buffers: bufs[i:j:j]}
 		if j-i > 1 {
 			start := len(b.oob)
-			b.oob = append(b.oob, make([]byte, space)...)
+			b.oob = slices.Grow(b.oob, space)[:start+space]
+			clear(b.oob[start:])
 			putSegmentSize(b.oob[start:], len(bufs[i]))
 			m.OOB = b.oob[start : start+space : start+space]
 		}
@@ -139,14 +142,16 @@ func (b *clientBatchWriter) send(bufs [][]byte, gso bool) error {
 // serverPacketReader reads datagrams for Server.recvLoop, enabling Linux UDP_GRO
 // when the underlying wire is a *net.UDPConn (directly or via *portSock).
 type serverPacketReader struct {
-	conn packetWire
-	udp  *net.UDPConn
-	ps   *portSock
-	buf  []byte
-	left []byte
-	size int
-	addr *net.UDPAddr
-	oob  [64]byte
+	conn     packetWire
+	udp      *net.UDPConn
+	ps       *portSock
+	buf      []byte
+	left     []byte
+	size     int
+	addr     *net.UDPAddr
+	lastAP   netip.AddrPort
+	lastAddr *net.UDPAddr
+	oob      [64]byte
 }
 
 func newServerPacketReader(conn packetWire) *serverPacketReader {
@@ -183,7 +188,11 @@ func (r *serverPacketReader) read() ([]byte, *net.UDPAddr, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		r.addr = net.UDPAddrFromAddrPort(ap)
+		if ap != r.lastAP || r.lastAddr == nil {
+			r.lastAP = ap
+			r.lastAddr = net.UDPAddrFromAddrPort(ap)
+		}
+		r.addr = r.lastAddr
 		if r.ps != nil {
 			r.ps.set.note(r.addr, r.ps.i, false)
 		}

@@ -339,7 +339,7 @@ func (c *Client) restStreams() {
 	c.streamMu.Lock()
 	defer c.streamMu.Unlock()
 	if cs := c.streams; cs != nil && cs.conn.Streams() == 0 {
-		c.streams = nil
+		c.setStreamsLocked(nil)
 		cs.conn.Drop()
 	}
 }

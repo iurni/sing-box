@@ -109,9 +109,9 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 		return
 	}
 	k := streamKey{ss.key, ev.Token}
-	s.streamMu.Lock()
+	s.streamMu.RLock()
 	st := s.streamConns[k]
-	s.streamMu.Unlock()
+	s.streamMu.RUnlock()
 	if st == nil {
 		if ctx.Err() != nil || rstream.IsFarewell(ev.Data) {
 			// The server is stopping: one started now would end at once, and
@@ -165,8 +165,15 @@ func (st *serverStreams) link() *link.Link {
 // of one may be there before anything else of it, and waits for that.
 func (s *Server) onDatagram(ss *serverSession, token uint32, stream uint64, p []byte) {
 	k := streamKey{ss.key, token}
-	s.streamMu.Lock()
+	s.streamMu.RLock()
 	st := s.streamConns[k]
+	s.streamMu.RUnlock()
+	if st != nil {
+		st.conn.Datagram(stream, p)
+		return
+	}
+	s.streamMu.Lock()
+	st = s.streamConns[k]
 	if past := ss.past.Load(); st == nil && (past == nil || past.streamKey != k) {
 		ss.early.add(token, stream, p)
 	}
@@ -239,7 +246,54 @@ func (c Config) datagramOf(l *link.Link, token uint32, stream uint64, p []byte) 
 	return wires, err == nil
 }
 
+func (s *Server) sendDatagram(ss *serverSession, token uint32, stream uint64, p []byte) bool {
+	if ss == nil {
+		return true // nobody is there
+	}
+	if s.cfg.CC || !ss.link.Has(crypto.CapDatagramPacket) {
+		return false
+	}
+	ss.sent.Add(1)
+	if tooLong(ss.link, p) {
+		return true
+	}
+	peer, _ := ss.snapshot()
+	if peer == nil || ss.resting() {
+		return true
+	}
+	var hdr [5 + binary.MaxVarintLen64]byte
+	hdr[0] = datagramByte
+	binary.BigEndian.PutUint32(hdr[1:5], token)
+	dgHdr := binary.AppendUvarint(hdr[:5], stream)
+
+	bp := shapePool.Get().(*[]byte)
+	wire, extra, err := ss.link.AppendData((*bp)[:wrapRoom], dgHdr, p)
+	if err != nil {
+		shapePool.Put(bp)
+		return false
+	}
+	if wire != nil {
+		to := ss.leaving(wire[wrapRoom:], peer)
+		if _, ok := wayOf(to); ok {
+			_, _ = s.put(ss, wire[wrapRoom:], to)
+		} else {
+			wrapped := ss.shaper(s.underTCP(to)).WrapIn(wire, wrapRoom)
+			_, _ = s.conn.WriteToUDP(wrapped, to)
+		}
+	}
+	shapePool.Put(bp)
+	if len(extra) > 0 {
+		out := s.together()
+		out.add(ss, extra)
+		out.send()
+	}
+	return true
+}
+
 func (s *Server) sendDatagrams(ss *serverSession, token uint32, stream uint64, ps [][]byte) bool {
+	if len(ps) == 1 {
+		return s.sendDatagram(ss, token, stream, ps[0])
+	}
 	if ss == nil {
 		return true // nobody is there
 	}
@@ -256,11 +310,53 @@ func (s *Server) sendDatagrams(ss *serverSession, token uint32, stream uint64, p
 	return took
 }
 
-func (c *Client) sendDatagrams(token uint32, stream uint64, ps [][]byte) bool {
+func (c *Client) sendDatagram(token uint32, stream uint64, p []byte) bool {
 	c.lastTX.now()
-	c.mu.Lock()
-	l, tun := c.link, c.tun
-	c.mu.Unlock()
+	l, tun := c.activeLinkTun()
+	if l == nil || c.cfg.CC || !l.Has(crypto.CapDatagramPacket) {
+		return false
+	}
+	if tooLong(l, p) {
+		c.up.Add(uint64(len(p)))
+		c.inPackets.Add(uint64(len(p)))
+		return true
+	}
+	var hdr [5 + binary.MaxVarintLen64]byte
+	hdr[0] = datagramByte
+	binary.BigEndian.PutUint32(hdr[1:5], token)
+	dgHdr := binary.AppendUvarint(hdr[:5], stream)
+
+	bp := shapePool.Get().(*[]byte)
+	wire, extra, err := l.AppendData((*bp)[:wrapRoom], dgHdr, p)
+	if err != nil {
+		shapePool.Put(bp)
+		return false
+	}
+	c.up.Add(uint64(len(p)))
+	c.inPackets.Add(uint64(len(p)))
+	if wire != nil {
+		err = writeOneHeadroom(tun, wire)
+		shapePool.Put(bp)
+		if err != nil {
+			return true
+		}
+	} else {
+		shapePool.Put(bp)
+	}
+	for _, w := range extra {
+		if _, err := tun.Write(w); err != nil {
+			break
+		}
+	}
+	return true
+}
+
+func (c *Client) sendDatagrams(token uint32, stream uint64, ps [][]byte) bool {
+	if len(ps) == 1 {
+		return c.sendDatagram(token, stream, ps[0])
+	}
+	c.lastTX.now()
+	l, tun := c.activeLinkTun()
 	if l == nil {
 		return false
 	}
@@ -326,6 +422,9 @@ func (s *Server) begin(ctx context.Context, k streamKey, st *serverStreams, conn
 func (s *Server) streamConfig(st *serverStreams, token uint32) rstream.Config {
 	cfg := rstream.Config{
 		Send: func(path uint8, p []byte, filler bool) error { return s.sendStream(st, path, token, p, filler) },
+		Datagram: func(stream uint64, p []byte) bool {
+			return s.sendDatagram(st.cur.Load(), token, stream, p)
+		},
 		Datagrams: func(stream uint64, ps [][]byte) bool {
 			return s.sendDatagrams(st.cur.Load(), token, stream, ps)
 		},
@@ -848,18 +947,14 @@ func (p *streamPaths) over() {
 
 // StreamsAvailable says whether the current session carries streams.
 func (c *Client) StreamsAvailable() bool {
-	c.mu.Lock()
-	l := c.link
-	c.mu.Unlock()
+	l := c.currentLink()
 	return l != nil && l.Has(crypto.CapStream)
 }
 
 // DatagramsAvailable says whether the session carries UDP as datagrams on
 // streams (crypto.CapDatagram).
 func (c *Client) DatagramsAvailable() bool {
-	c.mu.Lock()
-	l := c.link
-	c.mu.Unlock()
+	l := c.currentLink()
 	return l != nil && l.Has(crypto.CapStream) && l.Has(crypto.CapDatagram)
 }
 
@@ -910,9 +1005,7 @@ func (c *Client) OpenStream(addr string) (net.Conn, error) {
 
 // StreamsOpen counts the streams open on the client's stream connection.
 func (c *Client) StreamsOpen() int {
-	c.streamMu.Lock()
-	cs := c.streams
-	c.streamMu.Unlock()
+	cs := c.activeStreams.Load()
 	if cs == nil {
 		return 0
 	}
@@ -924,6 +1017,15 @@ func (c *Client) StreamsOpen() int {
 	return cs.conn.Stats().Streams
 }
 
+// setStreamsLocked updates c.streams and its lock-free mirror under c.streamMu.
+func (c *Client) setStreamsLocked(cs *clientStreams) {
+	c.streams = cs
+	c.activeStreams.Store(cs)
+	if cs != nil {
+		c.hadStreams.Store(true)
+	}
+}
+
 // streamConn returns the stream connection for the current server, starting
 // one if there is none (or the one there was belongs to another server).
 func (c *Client) streamConn() *clientStreams {
@@ -933,13 +1035,13 @@ func (c *Client) streamConn() *clientStreams {
 	if c.streams != nil {
 		select {
 		case <-c.streams.conn.Done():
-			c.streams = nil
+			c.setStreamsLocked(nil)
 		default:
 			if c.streams.server == server {
 				return c.streams
 			}
 			c.streams.conn.Drop() // another server knows nothing of these streams
-			c.streams = nil
+			c.setStreamsLocked(nil)
 		}
 	}
 	var tb [4]byte
@@ -950,11 +1052,9 @@ func (c *Client) streamConn() *clientStreams {
 	c.token = binary.BigEndian.Uint32(tb[:])
 	cs := &clientStreams{token: c.token, server: server}
 	overhead := 0
-	c.mu.Lock()
-	if c.link != nil {
-		overhead, _ = c.link.StreamOverhead()
+	if l := c.currentLink(); l != nil {
+		overhead, _ = l.StreamOverhead()
 	}
-	c.mu.Unlock()
 	has := func(cap crypto.Caps) func() bool {
 		return func() bool {
 			l := c.currentLink()
@@ -964,6 +1064,7 @@ func (c *Client) streamConn() *clientStreams {
 	streamCfg := rstream.Config{
 		Client:    true,
 		Send:      func(path uint8, p []byte, filler bool) error { return c.sendStream(cs, path, p, filler) },
+		Datagram:  func(stream uint64, p []byte) bool { return c.sendDatagram(cs.token, stream, p) },
 		Datagrams: func(stream uint64, ps [][]byte) bool { return c.sendDatagrams(cs.token, stream, ps) },
 		MaxPacket: func() int { return c.maxStreamPacket(cs) },
 		Owed: func() int {
@@ -1004,14 +1105,14 @@ func (c *Client) streamConn() *clientStreams {
 	}
 	cs.conn = rstream.New(streamCfg)
 	cs.path.conn.Store(cs.conn)
-	c.streams = cs
+	c.setStreamsLocked(cs)
 	go func() {
 		<-cs.conn.Ended()
 		cs.path.over()
 		c.streamMu.Lock()
 		defer c.streamMu.Unlock()
 		if c.streams == cs {
-			c.streams = nil
+			c.setStreamsLocked(nil)
 		}
 		c.learned = map[string]rstream.Learned{server: cs.conn.Learned()}
 	}()
@@ -1021,15 +1122,22 @@ func (c *Client) streamConn() *clientStreams {
 
 // currentLink is the session's link as it is now; nil between sessions.
 func (c *Client) currentLink() *link.Link {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.link
+	if a := c.activeLink.Load(); a != nil {
+		return a.link
+	}
+	return nil
+}
+
+// activeLinkTun returns the current (link, wireConn) pair lock-free.
+func (c *Client) activeLinkTun() (*link.Link, wireConn) {
+	if a := c.activeLink.Load(); a != nil {
+		return a.link, a.tun
+	}
+	return nil, nil
 }
 
 func (c *Client) maxStreamPacket(cs *clientStreams) int {
-	c.mu.Lock()
-	l := c.link
-	c.mu.Unlock()
+	l := c.currentLink()
 	if l == nil {
 		return 0
 	}
@@ -1043,9 +1151,7 @@ func (c *Client) maxStreamPacket(cs *clientStreams) int {
 func (c *Client) sendStream(cs *clientStreams, path uint8, p []byte, filler bool) error {
 	now := time.Now()
 	c.lastTX.now()
-	c.mu.Lock()
-	l, tun := c.link, c.tun
-	c.mu.Unlock()
+	l, tun := c.activeLinkTun()
 	if l == nil {
 		return ErrNoStreams
 	}
@@ -1066,9 +1172,7 @@ func (c *Client) sendStream(cs *clientStreams, path uint8, p []byte, filler bool
 func (c *Client) sendStreamBatch(cs *clientStreams, path uint8, pkts [][]byte, filler []bool) error {
 	now := time.Now()
 	c.lastTX.now()
-	c.mu.Lock()
-	l, tun := c.link, c.tun
-	c.mu.Unlock()
+	l, tun := c.activeLinkTun()
 	if l == nil {
 		return ErrNoStreams
 	}
@@ -1120,9 +1224,7 @@ func (c *Client) onStream(ev link.Event) {
 		bare.bareIn(ev.Token, ev.Data) // not a stream of this client's: payload its application carries, sent bare
 		return
 	}
-	c.streamMu.Lock()
-	cs := c.streams
-	c.streamMu.Unlock()
+	cs := c.activeStreams.Load()
 	if cs != nil && cs.token == ev.Token {
 		c.down.Add(uint64(len(ev.Data)))
 		cs.conn.ReceiveOn(ev.Path, ev.Data)
@@ -1138,7 +1240,7 @@ func (c *Client) streamsAfterHandshake() {
 	c.streamMu.Lock()
 	cs := c.streams
 	if cs != nil && (cs.server != server || !ok) {
-		c.streams = nil
+		c.setStreamsLocked(nil)
 	}
 	c.streamMu.Unlock()
 	if cs == nil {
@@ -1156,7 +1258,7 @@ func (c *Client) streamsAfterHandshake() {
 func (c *Client) closeStreams() {
 	c.streamMu.Lock()
 	cs := c.streams
-	c.streams = nil
+	c.setStreamsLocked(nil)
 	c.streamMu.Unlock()
 	switch {
 	case cs == nil:

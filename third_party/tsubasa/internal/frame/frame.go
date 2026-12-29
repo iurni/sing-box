@@ -207,6 +207,15 @@ func Join(body, fields []byte) []byte {
 	return out
 }
 
+// AppendJoin puts fields behind body in place and marks its first byte.
+// The caller must own body's backing array.
+func AppendJoin(body, fields []byte) []byte {
+	body = append(body, fields...)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(fields)))
+	body[0] |= FlagFields
+	return body
+}
+
 // AppendField adds one field to b. A value of more than 255 bytes is not one.
 func AppendField(b []byte, tag byte, value []byte) []byte {
 	if len(value) > 255 {
@@ -537,6 +546,31 @@ func AppendStreamShort(dst []byte, token uint32, data []byte) []byte {
 
 func AppendDataShort(dst, data []byte, seq uint32) []byte {
 	return append(append(slices.Grow(dst, DataShort+len(data)), byte(TypeDataShort), byte(seq>>16), byte(seq>>8), byte(seq)), data...)
+}
+
+// AppendDataShort2 encodes a short DATA frame whose payload is a followed by b.
+func AppendDataShort2(dst, a, b []byte, seq uint32) []byte {
+	out := append(slices.Grow(dst, DataShort+len(a)+len(b)), byte(TypeDataShort), byte(seq>>16), byte(seq>>8), byte(seq))
+	return append(append(out, a...), b...)
+}
+
+// AppendData2 encodes a DATA frame onto dst whose payload is a followed by b,
+// padded to max(padTo, DataHdr+len(a)+len(b)).
+func AppendData2(dst, a, b []byte, seq uint32, padTo int) ([]byte, error) {
+	total := len(a) + len(b)
+	if total > 0xFFFF {
+		return nil, ErrBounds
+	}
+	need := DataHdr + total
+	if padTo < need {
+		padTo = need
+	}
+	out := append(slices.Grow(dst, padTo), byte(TypeData))
+	out = binary.BigEndian.AppendUint16(out, uint16(total))
+	out = binary.BigEndian.AppendUint32(out, seq)
+	out = append(out, a...)
+	out = append(out, b...)
+	return zeroPad(out, len(dst)+padTo), nil
 }
 
 func BuildFecDataShort(gen uint32, idx uint8, inner []byte) []byte {

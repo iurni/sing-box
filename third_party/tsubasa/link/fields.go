@@ -131,8 +131,12 @@ func (l *Link) retell(tries int) time.Duration {
 // first and of the others as many as there is room for. alone:
 // the datagram is made for these, and is not one that was going anyway.
 func (l *Link) gather(path uint8, now time.Time, room int, alone bool) []byte {
+	return l.gatherInto(nil, path, now, room, alone)
+}
+
+func (l *Link) gatherInto(dst []byte, path uint8, now time.Time, room int, alone bool) []byte {
 	c := &l.ctl
-	var out []byte
+	out := dst[:0]
 	c.mu.Lock()
 	if n := len(c.seen); n > 0 && len(out)+2+n <= room {
 		out = frame.AppendField(out, frame.FieldSeen, c.seen)
@@ -255,7 +259,8 @@ func (l *Link) tellOn(path uint8) []byte {
 	l.pmu.RLock()
 	win, most, ov := l.p.Win, l.baseMaxWire, l.around()
 	l.pmu.RUnlock()
-	fields := l.gather(path, time.Now(), most-ov-1-2, true)
+	var fieldsBuf [256]byte
+	fields := l.gatherInto(fieldsBuf[:0], path, time.Now(), most-ov-1-2, true)
 	if len(fields) == 0 {
 		return nil
 	}

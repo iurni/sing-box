@@ -103,14 +103,21 @@ func (p Params) Validate() error {
 // Every returned chunk is guaranteed to produce a wire length that is both
 // <= MaxWire and outside the forbidden window (assuming Validate passes).
 func (p Params) Plan(app int) ([]Chunk, error) {
+	return p.PlanInto(nil, app)
+}
+
+// PlanInto is Plan appending into dst[:0] so callers with a stack-backed slice
+// avoid heap allocation on the common single-chunk path.
+func (p Params) PlanInto(dst []Chunk, app int) ([]Chunk, error) {
 	if app < 0 {
 		return nil, fmt.Errorf("sizing: negative app length %d", app)
 	}
+	dst = dst[:0]
 	// Candidate: a single DATA frame, no padding.
 	plain := p.DataHdr + app
 	wire := p.Wire(plain)
 	if wire <= p.MaxWire && !p.inWin(wire) {
-		return []Chunk{{Off: 0, Len: app, Frag: false, PadTo: plain}}, nil
+		return append(dst, Chunk{Off: 0, Len: app, Frag: false, PadTo: plain}), nil
 	}
 
 	padTargetWire := p.Win.Hi + 1
@@ -120,7 +127,7 @@ func (p Params) Plan(app int) ([]Chunk, error) {
 	if p.inWin(wire) && wire <= p.MaxWire {
 		switch {
 		case p.Policy == Split:
-			return p.split(app)
+			return p.splitInto(dst, app)
 		case p.Policy == PadUp && !canPadUp:
 			return nil, fmt.Errorf("sizing: pad-up impossible, window [%d,%d] reaches MaxWire %d",
 				p.Win.Lo, p.Win.Hi, p.MaxWire)
@@ -129,21 +136,21 @@ func (p Params) Plan(app int) ([]Chunk, error) {
 			if padPlain < plain {
 				padPlain = plain
 			}
-			return []Chunk{{Off: 0, Len: app, Frag: false, PadTo: padPlain}}, nil
+			return append(dst, Chunk{Off: 0, Len: app, Frag: false, PadTo: padPlain}), nil
 		default: // Auto, window reaches MTU -> must split down
-			return p.split(app)
+			return p.splitInto(dst, app)
 		}
 	}
 
 	// Otherwise the single frame is simply too big for the MTU: split.
-	return p.split(app)
+	return p.splitInto(dst, app)
 }
 
-// split chops the app payload into FRAG chunks, each landing at a legal wire
+// splitInto chops the app payload into FRAG chunks, each landing at a legal wire
 // size. When the window sits below the MTU we pack chunks just under the MTU
 // (above the window, few packets); when the window reaches the MTU we keep
 // every chunk below the window instead.
-func (p Params) split(app int) ([]Chunk, error) {
+func (p Params) splitInto(chunks []Chunk, app int) ([]Chunk, error) {
 	var target int
 	switch {
 	case p.Win.active() && p.Win.Hi < p.MaxWire:
@@ -159,7 +166,7 @@ func (p Params) split(app int) ([]Chunk, error) {
 			target, p.Overhead, p.FragHdr)
 	}
 
-	var chunks []Chunk
+	chunks = chunks[:0]
 	for off := 0; off < app; off += perChunk {
 		n := perChunk
 		if off+n > app {

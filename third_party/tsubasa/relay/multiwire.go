@@ -32,9 +32,9 @@ type multiWire struct {
 	fanned atomic.Bool // more than one wire: reads come from in
 	direct sync.Mutex  // held across a read of the one wire, while there is one
 
-	in     chan []byte   // datagrams read, each in a buffer from multiReadPool
-	failed chan error    // the first wire's read error: without it there is no session
-	closed chan struct{} // closed by Close
+	in     chan multiReadItem // datagrams read, each in a buffer from multiReadPool
+	failed chan error         // the first wire's read error: without it there is no session
+	closed chan struct{}      // closed by Close
 	once   sync.Once
 
 	deadline deadline.Deadline // of a read of in
@@ -42,6 +42,11 @@ type multiWire struct {
 	mu    sync.Mutex
 	all   []*pathWire // every wire not yet closed, those exchanged away and still read among them
 	asked []askedFlow // what the handshake went out on beside the first, for further paths (openFurther)
+}
+
+type multiReadItem struct {
+	bp *[]byte
+	n  int
 }
 
 // pathWire is one wire of a multiWire.
@@ -61,7 +66,7 @@ const retiredFor = 2 * time.Second
 // have carried nothing yet.
 func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m := &multiWire{
-		in:     make(chan []byte, 256),
+		in:     make(chan multiReadItem, 256),
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
@@ -210,7 +215,7 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 			continue
 		}
 		select {
-		case m.in <- (*bp)[:n]:
+		case m.in <- multiReadItem{bp: bp, n: n}:
 		case <-m.closed:
 			multiReadPool.Put(bp)
 			return
@@ -228,13 +233,13 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		m.direct.Unlock()
 	}
 	select {
-	case b := <-m.in: // one that is waiting is taken though the deadline has passed
-		return m.take(p, b), nil
+	case item := <-m.in: // one that is waiting is taken though the deadline has passed
+		return m.take(p, item), nil
 	default:
 	}
 	select {
-	case b := <-m.in:
-		return m.take(p, b), nil
+	case item := <-m.in:
+		return m.take(p, item), nil
 	case err := <-m.failed:
 		return 0, err
 	case <-m.deadline.Passed():
@@ -244,10 +249,9 @@ func (m *multiWire) Read(p []byte) (int, error) {
 	}
 }
 
-func (m *multiWire) take(p, b []byte) int {
-	n := copy(p, b)
-	b = b[:cap(b)]
-	multiReadPool.Put(&b)
+func (m *multiWire) take(p []byte, item multiReadItem) int {
+	n := copy(p, (*item.bp)[:item.n])
+	multiReadPool.Put(item.bp)
 	return n
 }
 

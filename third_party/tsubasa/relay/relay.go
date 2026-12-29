@@ -654,7 +654,7 @@ type Server struct {
 	singleOnce sync.Once
 	born       atomic.Uint64 // counts the sessions made, for serverSession.born
 
-	streamMu    sync.Mutex
+	streamMu    sync.RWMutex
 	streamConns map[streamKey]*serverStreams // each client's stream connection (Streams)
 	sends       sync.Pool                    // of *together
 	flowMu      sync.Mutex
@@ -808,6 +808,7 @@ func (ss *serverSession) touch(path uint8, peer *net.UDPAddr, now time.Time) (mo
 			at = &ss.peer
 		}
 		switch was := *at; {
+		case was == peer && (path != 0 || ss.came):
 		case was == nil, path == 0 && !ss.came: // of the ports that a handshake is answered at the client goes on by one
 			moved = came
 		case !was.IP.Equal(peer.IP):
@@ -1243,9 +1244,11 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, ss *
 		}
 		_, way := wayOf(addr)
 		ss.link.ByWay(path, way)
-		if from := addr.AddrPort(); path == 0 && !way && ss.key.node != (mesh.ID{}) {
+		if path == 0 && !way && ss.key.node != (mesh.ID{}) {
+			from := addr.AddrPort()
 			if was := ss.from.Load(); was == nil || *was != from {
-				ss.from.Store(&from)
+				p := from
+				ss.from.Store(&p)
 				ss.link.SayFrom(from)
 			}
 		}
@@ -2130,6 +2133,11 @@ func (u *udpApp) WritePacket(pkt []byte) error {
 
 func (u *udpApp) Close() error { return u.conn.Close() }
 
+type activeLink struct {
+	link *link.Link
+	tun  wireConn
+}
+
 type Client struct {
 	app       PacketIO              // application side: a local UDP socket (proxy) or a TUN device (VPN)
 	door      atomic.Bool           // a node's: its sessions from now on are from the door (door.go)
@@ -2153,11 +2161,12 @@ type Client struct {
 	runDone     chan struct{} // closed after every goroutine from the current Start has stopped
 	wireDone    chan struct{} // closed once the wire is, after Start's context is done (WireClosed)
 
-	mu        sync.Mutex
-	serverIdx int
-	tun       wireConn
-	link      *link.Link
-	lastHS    time.Time
+	mu         sync.Mutex
+	serverIdx  int
+	tun        wireConn
+	link       *link.Link
+	activeLink atomic.Pointer[activeLink] // lock-free mirror of (link, tun) updated under mu
+	lastHS     time.Time
 	been      map[string]bool            // servers that this client has been to under a look, and that know one come back
 	wayOut    net.IP                     // the local address the session was made from (watchWayOut)
 	sessionOf string                     // the server the session is with
@@ -2192,9 +2201,11 @@ type Client struct {
 
 	strays strayLog // datagrams on the wire that did not authenticate
 
-	streamMu sync.Mutex
-	streams  *clientStreams // the stream connection, once a stream was opened
-	token    uint32         // the latest one's
+	streamMu      sync.Mutex
+	streams       *clientStreams                // the stream connection, once a stream was opened
+	activeStreams atomic.Pointer[clientStreams] // lock-free mirror of streams updated under streamMu
+	hadStreams    atomic.Bool                   // true once a stream connection has ever been opened (token != 0)
+	token         uint32                        // the latest one's
 
 	chain    *Client            // the client of the chain that carries this one's session, when this one runs it (NewCarriedClientVia)
 	endChain context.CancelFunc // it ends after this one, which has its last to send by it
@@ -2218,9 +2229,7 @@ func (c *Client) handUp(pkt []byte) error {
 		c.cfg.Mesh.saidDatagram(c.cfg.node, token, stream, p, nil)
 		return nil
 	} else if ok {
-		c.streamMu.Lock()
-		cs, had := c.streams, c.token != 0
-		c.streamMu.Unlock()
+		cs, had := c.activeStreams.Load(), c.hadStreams.Load()
 		if cs != nil && cs.token == token {
 			cs.conn.Datagram(stream, p)
 		}
@@ -3523,6 +3532,7 @@ func (c *Client) install(d dialed) {
 	sameServer := c.sessionOf == server.String()
 	c.sessionOf = server.String()
 	c.tun, c.link, c.lastHS = tun, l, now
+	c.activeLink.Store(&activeLink{link: l, tun: tun})
 	if d.from != nil {
 		c.wayOut = d.from // as it was before the handshake: what changed in it is seen to have
 	}
@@ -3956,9 +3966,7 @@ func (c *Client) pumpLocal(ctx context.Context) {
 		now := time.Now()
 		c.packets.Store(now.UnixNano())
 		c.lastTX.now()
-		c.mu.Lock()
-		l, tun := c.link, c.tun
-		c.mu.Unlock()
+		l, tun := c.activeLinkTun()
 		gated := 0
 		if c.cfg.CC {
 			// Before it is sealed (sendUp).
@@ -4029,8 +4037,11 @@ func (c *Client) pumpWire(ctx context.Context) {
 	var (
 		armedOn wireConn
 		armed   time.Time // the buffer's deadline, which the read's was set to; zero: none
+		curTun  wireConn
+		curLink *link.Link
 	)
 	done := func() {
+		curTun, curLink = nil, nil
 		c.mu.Lock()
 		c.reading = nil
 		c.readOn.Broadcast()
@@ -4041,14 +4052,17 @@ func (c *Client) pumpWire(ctx context.Context) {
 		// The wire and link are taken, and said to be read from, in one step,
 		// which says that this loop is out of the ones before: drainOld takes
 		// a replaced link over only then. Link.Decode deliberately has one
-		// receiver.
-		c.mu.Lock()
-		tun, l := c.tun, c.link
-		if c.reading != l {
-			c.reading = l
-			c.readOn.Broadcast()
+		// receiver. While activeLink is unchanged, c.reading already holds curLink.
+		if a := c.activeLink.Load(); a == nil || a.link != curLink || curLink == nil {
+			c.mu.Lock()
+			curTun, curLink = c.tun, c.link
+			if c.reading != curLink {
+				c.reading = curLink
+				c.readOn.Broadcast()
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
+		tun, l := curTun, curLink
 		if rb != nil && l != nil && l.ID() != rbLink {
 			rb.Reset() // session changed: the peer's sequence space restarts at 0
 			rbLink = l.ID()

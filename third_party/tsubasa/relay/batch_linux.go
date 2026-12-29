@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"slices"
 	"unsafe"
 
 	"golang.org/x/net/ipv4"
@@ -188,7 +189,8 @@ func (b *batchWriter) send(bufs [][]byte, addrs []*net.UDPAddr, gso bool) error 
 		m := ipv4.Message{Buffers: bufs[i:j:j], Addr: addrs[i]}
 		if j-i > 1 {
 			start := len(b.oob)
-			b.oob = append(b.oob, make([]byte, space)...)
+			b.oob = slices.Grow(b.oob, space)[:start+space]
+			clear(b.oob[start:])
 			putSegmentSize(b.oob[start:], len(bufs[i]))
 			m.OOB = b.oob[start : start+space : start+space]
 		}

@@ -135,8 +135,9 @@ type Sent struct {
 }
 
 type sentPacket struct {
-	at time.Time
-	b  []byte
+	at    time.Time
+	b     []byte
+	owned bool
 }
 
 // Add has p go at now, and returns its number. It keeps p, which is not to change any more.
@@ -145,7 +146,26 @@ func (s *Sent) Add(p []byte, now time.Time) uint64 {
 		s.first, s.ring = s.next, make([]sentPacket, 64)
 	}
 	x := place(&s.ring, s.next, func(x *sentPacket) bool { return now.Sub(x.at) < keepFor })
-	x.at, x.b = now, p
+	x.at, x.b, x.owned = now, p, false
+	s.next++
+	s.first = max(s.first, s.next-min(s.next, uint64(len(s.ring))))
+	return s.next - 1
+}
+
+// AddCopy is Add that copies p into a ring-owned buffer (reusing the slot's
+// backing array once warmed up) so the caller may immediately reuse p.
+func (s *Sent) AddCopy(p []byte, now time.Time) uint64 {
+	if s.ring == nil {
+		s.first, s.ring = s.next, make([]sentPacket, 64)
+	}
+	x := place(&s.ring, s.next, func(x *sentPacket) bool { return now.Sub(x.at) < keepFor })
+	if x.owned {
+		x.b = append(x.b[:0], p...)
+	} else {
+		x.b = append([]byte(nil), p...)
+		x.owned = true
+	}
+	x.at = now
 	s.next++
 	s.first = max(s.first, s.next-min(s.next, uint64(len(s.ring))))
 	return s.next - 1

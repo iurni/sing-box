@@ -51,11 +51,58 @@ func (s *Stream) MaxDatagram() int { return s.c.MaxDatagram() }
 
 // SendDatagram queues p to go to the peer on the stream once, in one packet.
 // It returns at once; a datagram that cannot go soon enough is dropped.
-func (s *Stream) SendDatagram(p []byte) error { return s.SendDatagrams([][]byte{p}) }
+func (s *Stream) SendDatagram(p []byte) error {
+	c := s.c
+	s.mu.Lock()
+	err := s.err
+	gone := s.resetSent || s.resetRecv || s.writeClosed
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if gone {
+		return net.ErrClosed
+	}
+	if c.cfg.Datagram != nil {
+		if c.cfg.Datagram(s.id, p) {
+			c.mu.Lock()
+			c.dgSent++
+			c.mu.Unlock()
+			return nil
+		}
+	} else if c.cfg.Datagrams != nil && c.cfg.Datagrams(s.id, [][]byte{p}) {
+		c.mu.Lock()
+		c.dgSent++
+		c.mu.Unlock()
+		return nil
+	}
+	most := c.MaxDatagram()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	if len(p) > most {
+		c.mu.Unlock()
+		return ErrDatagramTooLarge
+	}
+	if len(c.dgOut)-c.dgOutHead >= maxDatagramsOut {
+		c.popDgOutLocked()
+		c.dgDropped++
+	}
+	c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), time.Now()})
+	c.dgWait.Store(true)
+	c.mu.Unlock()
+	c.signal()
+	return nil
+}
 
 // SendDatagrams is SendDatagram of several. Of those too long for a packet it says so, and
 // sends the rest.
 func (s *Stream) SendDatagrams(ps [][]byte) error {
+	if len(ps) == 1 {
+		return s.SendDatagram(ps[0])
+	}
 	c := s.c
 	s.mu.Lock()
 	err := s.err
@@ -84,9 +131,8 @@ func (s *Stream) SendDatagrams(ps [][]byte) error {
 			err = ErrDatagramTooLarge
 			continue
 		}
-		if len(c.dgOut) >= maxDatagramsOut {
-			c.dgOut[0] = outDatagram{}
-			c.dgOut = c.dgOut[1:]
+		if len(c.dgOut)-c.dgOutHead >= maxDatagramsOut {
+			c.popDgOutLocked()
 			c.dgDropped++
 		}
 		c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), time.Now()})
@@ -95,6 +141,20 @@ func (s *Stream) SendDatagrams(ps [][]byte) error {
 	c.mu.Unlock()
 	c.signal()
 	return err
+}
+
+func (c *Conn) popDgOutLocked() {
+	c.dgOut[c.dgOutHead] = outDatagram{}
+	c.dgOutHead++
+	if c.dgOutHead == len(c.dgOut) {
+		c.dgOut = c.dgOut[:0]
+		c.dgOutHead = 0
+	} else if c.dgOutHead >= 32 && c.dgOutHead*2 >= len(c.dgOut) {
+		n := copy(c.dgOut, c.dgOut[c.dgOutHead:])
+		clear(c.dgOut[n:])
+		c.dgOut = c.dgOut[:n]
+		c.dgOutHead = 0
+	}
 }
 
 // Datagram takes a datagram of the stream so numbered, that came by itself (Config.Datagrams) or in
@@ -134,7 +194,7 @@ func (s *Stream) waitDatagram() error {
 	if s.c.halted.Load() {
 		return ErrHalted
 	}
-	for len(s.dgIn) == 0 {
+	for len(s.dgIn) == s.dgInHead {
 		switch {
 		case s.c.halted.Load():
 			return ErrHalted
@@ -154,8 +214,17 @@ func (s *Stream) waitDatagram() error {
 
 // nextDatagram takes the oldest unread one. The caller holds s.mu.
 func (s *Stream) nextDatagram() (p []byte) {
-	p, s.dgIn[0] = s.dgIn[0], nil
-	s.dgIn = s.dgIn[1:]
+	p, s.dgIn[s.dgInHead] = s.dgIn[s.dgInHead], nil
+	s.dgInHead++
+	if s.dgInHead == len(s.dgIn) {
+		s.dgIn = s.dgIn[:0]
+		s.dgInHead = 0
+	} else if s.dgInHead >= 32 && s.dgInHead*2 >= len(s.dgIn) {
+		n := copy(s.dgIn, s.dgIn[s.dgInHead:])
+		clear(s.dgIn[n:])
+		s.dgIn = s.dgIn[:n]
+		s.dgInHead = 0
+	}
 	s.dgHeld -= len(p)
 	return p
 }
@@ -187,10 +256,10 @@ func (c *Conn) datagramHead() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.dgOut) == 0 {
+	if len(c.dgOut) == c.dgOutHead {
 		return 0
 	}
-	d := c.dgOut[0]
+	d := c.dgOut[c.dgOutHead]
 	return 1 + uvLen(d.s.id) + uvLen(uint64(len(d.b))) + len(d.b)
 }
 
@@ -213,12 +282,11 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	for len(c.dgOut) > 0 {
-		d := c.dgOut[0]
+	for len(c.dgOut) > c.dgOutHead {
+		d := c.dgOut[c.dgOutHead]
 		if now.Sub(d.at) > datagramMaxAge {
 			c.crowded = now
-			c.dgOut[0] = outDatagram{}
-			c.dgOut = c.dgOut[1:]
+			c.popDgOutLocked()
 			c.dgDropped++
 			continue
 		}
@@ -226,8 +294,7 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 		if len(nb) > maxPacket {
 			if c.headLen+len(nb)-len(b) > maxPacket+c.left {
 				// A packet with nothing else in it, nor behind it, cannot hold it either.
-				c.dgOut[0] = outDatagram{}
-				c.dgOut = c.dgOut[1:]
+				c.popDgOutLocked()
 				c.dgDropped++
 				continue
 			}
@@ -238,11 +305,10 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 			c.crowded = now
 		}
 		frames = append(frames, sentFrame{typ: fDatagram, id: d.s.id})
-		c.dgOut[0] = outDatagram{}
-		c.dgOut = c.dgOut[1:]
+		c.popDgOutLocked()
 		c.dgSent++
 		c.newData = true
 	}
-	c.dgWait.Store(len(c.dgOut) > 0)
+	c.dgWait.Store(len(c.dgOut) > c.dgOutHead)
 	return b, frames
 }

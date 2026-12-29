@@ -11,6 +11,7 @@ import (
 	"crypto/cipher"
 	"crypto/subtle"
 	"errors"
+	"sync"
 	"unsafe"
 )
 
@@ -46,19 +47,32 @@ func NewGCM(key []byte) (cipher.AEAD, error) {
 	if err != nil || width == 0 {
 		return std, err
 	}
-	return &gcm{std, newTable(key)}, nil
+	return &GCM{std, newTable(key)}, nil
 }
 
-type gcm struct {
+// GCM is wide-AES AES-256-GCM, falling back to stdlib AEAD for oversized messages.
+type GCM struct {
 	cipher.AEAD
 	t *table
 }
 
 var errOpen = errors.New("vaes: message authentication failed")
 
-func (g *gcm) Seal(dst, nonce, plaintext, data []byte) []byte {
+func (g *GCM) Seal(dst, nonce, plaintext, data []byte) []byte {
 	if len(plaintext) > most || len(data) > aes.BlockSize || len(nonce) != nonceSize {
 		return g.AEAD.Seal(dst, nonce, plaintext, data)
+	}
+	all, out := extend(dst, len(plaintext)+tagSize)
+	overlap(out, plaintext)
+	g.run(true, out, plaintext, (*[nonceSize]byte)(nonce), data, (*[tagSize]byte)(out[len(plaintext):]))
+	return all
+}
+
+// SealNonce is Seal taking the 12-byte nonce by pointer so stack nonces do not escape.
+func (g *GCM) SealNonce(dst []byte, nonce *[nonceSize]byte, plaintext, data []byte) []byte {
+	if len(plaintext) > most || len(data) > aes.BlockSize {
+		nc := *nonce
+		return g.AEAD.Seal(dst, nc[:], plaintext, data)
 	}
 	all, out := extend(dst, len(plaintext)+tagSize)
 	overlap(out, plaintext)
@@ -66,10 +80,29 @@ func (g *gcm) Seal(dst, nonce, plaintext, data []byte) []byte {
 	return all
 }
 
-func (g *gcm) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
+func (g *GCM) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
 	n := len(ciphertext) - tagSize
 	if n < 0 || n > most || len(data) > aes.BlockSize || len(nonce) != nonceSize {
 		return g.AEAD.Open(dst, nonce, ciphertext, data)
+	}
+	all, out := extend(dst, n)
+	overlap(out, ciphertext)
+	got := [tagSize]byte(ciphertext[n:])
+	var want [tagSize]byte
+	g.run(false, out, ciphertext[:n], (*[nonceSize]byte)(nonce), data, &want)
+	if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
+		clear(out)
+		return nil, errOpen
+	}
+	return all, nil
+}
+
+// OpenNonce is Open taking the 12-byte nonce by pointer so stack nonces do not escape.
+func (g *GCM) OpenNonce(dst []byte, nonce *[nonceSize]byte, ciphertext, data []byte) ([]byte, error) {
+	n := len(ciphertext) - tagSize
+	if n < 0 || n > most || len(data) > aes.BlockSize {
+		nc := *nonce
+		return g.AEAD.Open(dst, nc[:], ciphertext, data)
 	}
 	all, out := extend(dst, n)
 	overlap(out, ciphertext)
@@ -84,11 +117,10 @@ func (g *gcm) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
 }
 
 // run seals or opens src into as much of dst.
-func (g *gcm) run(seal bool, dst, src, nonce, data []byte, tag *[tagSize]byte) {
+func (g *GCM) run(seal bool, dst, src []byte, iv *[nonceSize]byte, data []byte, tag *[tagSize]byte) {
 	var aad [aes.BlockSize]byte
 	copy(aad[:], data)
 	to, from, n := unsafe.SliceData(dst), unsafe.SliceData(src), len(src)
-	iv := (*[nonceSize]byte)(nonce)
 	if width == 512 {
 		if seal {
 			seal512(g.t, to, from, n, iv, &aad, len(data), tag)
@@ -151,6 +183,8 @@ func NewCTR(key []byte) *CTR {
 	return &CTR{block, newTable(key)}
 }
 
+var blockPool = sync.Pool{New: func() any { return new([aes.BlockSize]byte) }}
+
 // First is the first block of the keystream of a nonce.
 func (c *CTR) First(nonce *[nonceSize]byte) (b [aes.BlockSize]byte) {
 	switch width {
@@ -161,10 +195,12 @@ func (c *CTR) First(nonce *[nonceSize]byte) (b [aes.BlockSize]byte) {
 		xor256(c.t, &b[0], &b[0], 0, nonce, &last)
 		copy(b[:], last[:])
 	default:
-		iv := make([]byte, len(b))
-		copy(iv, nonce[:])
-		c.block.Encrypt(iv, iv)
-		copy(b[:], iv)
+		bp := blockPool.Get().(*[aes.BlockSize]byte)
+		copy(bp[:nonceSize], nonce[:])
+		clear(bp[nonceSize:])
+		c.block.Encrypt(bp[:], bp[:])
+		b = *bp
+		blockPool.Put(bp)
 	}
 	return b
 }

@@ -206,9 +206,10 @@ func unwrapUDPConn(conn net.Conn, target *net.UDPAddr) (udp *net.UDPConn, canDir
 // optional Linux sendmmsg / UDP_SEGMENT GSO batch sending and UDP_GRO eligibility.
 type batchSock struct {
 	net.Conn
-	udp           *net.UDPConn
-	batch         *clientBatchWriter
-	canDirectRead bool
+	udp            *net.UDPConn
+	batch          *clientBatchWriter
+	canDirectRead  bool
+	canDirectWrite bool
 }
 
 func newBatchSock(conn net.Conn, udp *net.UDPConn, canDirectRead, canDirectWrite bool) wireConn {
@@ -217,14 +218,21 @@ func newBatchSock(conn net.Conn, udp *net.UDPConn, canDirectRead, canDirectWrite
 		bw = newClientBatchWriter(udp)
 	}
 	return &batchSock{
-		Conn:          conn,
-		udp:           udp,
-		batch:         bw,
-		canDirectRead: canDirectRead && udp != nil,
+		Conn:           conn,
+		udp:            udp,
+		batch:          bw,
+		canDirectRead:  canDirectRead && udp != nil,
+		canDirectWrite: canDirectWrite && udp != nil,
 	}
 }
 
 func (s *batchSock) Read(p []byte) (n int, err error) {
+	if s.canDirectRead {
+		for n, err = s.udp.Read(p); errors.Is(err, errTooLong); {
+			n, err = s.udp.Read(p)
+		}
+		return n, err
+	}
 	for n, err = s.Conn.Read(p); errors.Is(err, errTooLong); {
 		n, err = s.Conn.Read(p)
 	}
@@ -232,6 +240,14 @@ func (s *batchSock) Read(p []byte) (n int, err error) {
 }
 
 func (s *batchSock) Write(p []byte) (n int, err error) {
+	if s.canDirectWrite {
+		for range 4 {
+			if n, err = s.udp.Write(p); !errors.Is(err, errTooLong) {
+				break
+			}
+		}
+		return n, err
+	}
 	for range 4 {
 		if n, err = s.Conn.Write(p); !errors.Is(err, errTooLong) {
 			break
@@ -266,6 +282,25 @@ func (m *multiWire) pathFor(p []byte) *pathWire {
 		}
 	}
 	return pw
+}
+
+// writeOneHeadroom writes a single sealed packet with wrapRoom bytes of leading
+// headroom (pkt = b[wrapRoom:]) using in-place obfuscation/look wrapping.
+func writeOneHeadroom(w wireConn, b []byte) error {
+	switch t := w.(type) {
+	case *multiWire:
+		pw := t.pathFor(b[wrapRoom:])
+		return writeOneHeadroom(pw.w, b)
+	case plainWire:
+		return writeOneHeadroom(t.c, b)
+	case *shapedWire:
+		_, err := t.c.Write(t.s.WrapIn(b, wrapRoom))
+		return err
+	case *lookFlow:
+		return t.writeOneHeadroom(b)
+	}
+	_, err := w.Write(b[wrapRoom:])
+	return err
 }
 
 // writeBatchPath writes a batch of sealed packets (each having wrapRoom bytes
@@ -312,6 +347,25 @@ func writeBatchPath(w wireConn, pkts [][]byte) error {
 		}
 	}
 	return nil
+}
+
+func (f *lookFlow) writeOneHeadroom(b []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return net.ErrClosed
+	}
+	if !f.crossed() {
+		if err := f.comeBack(); err != nil {
+			return err
+		}
+	}
+	c := f.cur.Load()
+	if c != nil && c.hello == nil {
+		_, err := c.c.Write(c.s.WrapIn(b, wrapRoom))
+		return err
+	}
+	return f.put(b[wrapRoom:])
 }
 
 func (f *lookFlow) writeBatchHeadroom(pkts [][]byte) error {

@@ -346,11 +346,7 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func nonceFor(ctr uint64) []byte {
-	var n [nonceSize]byte
-	binary.BigEndian.PutUint64(n[4:], ctr)
-	return n[:]
-}
+var noncePool = sync.Pool{New: func() any { return new([nonceSize]byte) }}
 
 // ---- Session (data plane) -------------------------------------------------
 
@@ -409,7 +405,8 @@ func Path(wire []byte) uint8 { return wire[4] & 0x7f }
 
 // keys is one phase's pair of AEADs.
 type keys struct {
-	send, recv cipher.AEAD
+	send, recv   cipher.AEAD
+	sendV, recvV *vaes.GCM
 }
 
 // Session is an established, keyed channel. Seal and Open may be called from
@@ -424,13 +421,16 @@ type Session struct {
 
 	// chain is what Upgrade derives the second phase's keys from, with the secret
 	// it is given. Kept only on a session whose ends both announced CapPQ.
-	chain []byte
+	upgradeMu sync.Mutex
+	chain     []byte
 
-	mu       sync.Mutex
-	phase    [2]*keys                   // [1] is nil until Upgrade
-	sendNum  [2][MaxPaths]uint64        // next number, by phase and path
+	phase    [2]atomic.Pointer[keys]    // [1] is nil until Upgrade
+	upgraded atomic.Bool                // Upgrade has run: Seal uses phase 1
+	sendNum  [2][MaxPaths]atomic.Uint64 // next number, by phase and path
+
+	recvMu   sync.Mutex
 	windows  [2][MaxPaths]*replayWindow // allocated at a path's first packet
-	upgraded bool                       // Upgrade has run: Seal uses phase 1
+	lastNext [2][MaxPaths]atomic.Uint64 // w.last + 1 for lock-free ShortHeader reconstruction
 }
 
 // ID is the 4-byte session identifier carried in every data packet. The server
@@ -463,8 +463,8 @@ func (s *Session) PeerAnnounced(c Caps) bool { return s.peer&c != 0 }
 // highest of them on each. What lies between the two was lost on the way
 // here, or is still on it.
 func (s *Session) Arrived() (got, of uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
 	for ph := range s.windows {
 		for _, w := range s.windows[ph] {
 			if w != nil && w.init {
@@ -477,9 +477,7 @@ func (s *Session) Arrived() (got, of uint64) {
 
 // Upgraded reports whether Upgrade has run.
 func (s *Session) Upgraded() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.upgraded
+	return s.upgraded.Load()
 }
 
 // Seal wraps an inner frame into a wire data packet on path 0, under the
@@ -510,18 +508,15 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire
 	if path >= MaxPaths {
 		panic("crypto: path out of range")
 	}
-	s.mu.Lock()
 	ph := 0
-	if s.upgraded && !initial {
+	if !initial && s.upgraded.Load() {
 		ph = 1
 	}
-	k := s.phase[ph]
-	num := s.sendNum[ph][path]
-	s.sendNum[ph][path]++
-	s.mu.Unlock()
+	k := s.phase[ph].Load()
 	if k == nil {
 		panic("crypto: the session has no keys of that phase") // SealInitial on a session of the hybrid handshake
 	}
+	num := s.sendNum[ph][path].Add(1) - 1
 	if num > numberMask {
 		panic("crypto: packet numbers exhausted") // 2^56 packets on one path
 	}
@@ -539,7 +534,17 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire
 	}
 	// AAD = the cleartext header, so id+counter are authenticated: what a short one
 	// leaves out, by the nonce.
-	return k.send.Seal(out, nonceFor(ctr), frame, out[n:]), ctr
+	if k.sendV != nil {
+		var nonce [nonceSize]byte
+		binary.BigEndian.PutUint64(nonce[4:], ctr)
+		return k.sendV.SealNonce(out, &nonce, frame, out[n:]), ctr
+	}
+	np := noncePool.Get().(*[nonceSize]byte)
+	binary.BigEndian.PutUint32(np[:4], 0)
+	binary.BigEndian.PutUint64(np[4:], ctr)
+	wire = k.send.Seal(out, np[:], frame, out[n:])
+	noncePool.Put(np)
+	return wire, ctr
 }
 
 // Open authenticates and decrypts a wire data packet into its inner frame.
@@ -571,18 +576,13 @@ func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
 	if path >= MaxPaths {
 		return nil, Packet{}, ErrAuth
 	}
-	s.mu.Lock()
-	k, w := s.phase[ph], s.windows[ph][path]
-	var next uint64
-	if w != nil && w.init {
-		next = w.last + 1
-	}
-	s.mu.Unlock()
+	k := s.phase[ph].Load()
 	if k == nil {
 		return nil, Packet{}, ErrAuth
 	}
 	var ctr uint64
 	if head == ShortHeader {
+		next := s.lastNext[ph][path].Load()
 		ctr = uint64(wire[4])<<pathShift | nearest(next, uint64(wire[5])<<16|uint64(wire[6])<<8|uint64(wire[7]))
 	} else {
 		ctr = binary.BigEndian.Uint64(wire[4:12])
@@ -592,17 +592,33 @@ func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
 	if in {
 		to = wire[head:head]
 	}
-	pt, err := k.recv.Open(to, nonceFor(ctr), wire[head:], wire[:head])
+	var pt []byte
+	var err error
+	if k.recvV != nil {
+		var nonce [nonceSize]byte
+		binary.BigEndian.PutUint64(nonce[4:], ctr)
+		pt, err = k.recvV.OpenNonce(to, &nonce, wire[head:], wire[:head])
+	} else {
+		np := noncePool.Get().(*[nonceSize]byte)
+		binary.BigEndian.PutUint32(np[:4], 0)
+		binary.BigEndian.PutUint64(np[4:], ctr)
+		pt, err = k.recv.Open(to, np[:], wire[head:], wire[:head])
+		noncePool.Put(np)
+	}
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}
-	s.mu.Lock()
-	if w = s.windows[ph][path]; w == nil {
+	s.recvMu.Lock()
+	w := s.windows[ph][path]
+	if w == nil {
 		w = new(replayWindow)
 		s.windows[ph][path] = w
 	}
 	v := w.admit(pk.Number)
-	s.mu.Unlock()
+	if v == replayAccepted && w.last == pk.Number {
+		s.lastNext[ph][path].Store(w.last + 1)
+	}
+	s.recvMu.Unlock()
 	switch v {
 	case replayDuplicate:
 		return nil, Packet{}, ErrReplay
@@ -629,8 +645,8 @@ var ErrNoUpgrade = errors.New("crypto: the session takes no upgrade")
 // break X25519 has them. With shared from a post-quantum KEM, the second keys
 // need that broken too.
 func (s *Session) Upgrade(shared, transcript []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.upgradeMu.Lock()
+	defer s.upgradeMu.Unlock()
 	if s.chain == nil { // never agreed, or used already
 		return ErrNoUpgrade
 	}
@@ -645,7 +661,10 @@ func (s *Session) Upgrade(shared, transcript []byte) error {
 	if err != nil {
 		return err
 	}
-	s.phase[1], s.upgraded, s.chain = k, true, nil
+	// Store phase[1] before setting upgraded so lock-free seal() always sees non-nil phase[1].
+	s.phase[1].Store(k)
+	s.upgraded.Store(true)
+	s.chain = nil
 	return nil
 }
 
@@ -672,7 +691,9 @@ func directionalKeys(prk []byte, context string, initiator bool) (*keys, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &keys{send: send, recv: recv}, nil
+	sendV, _ := send.(*vaes.GCM)
+	recvV, _ := recv.(*vaes.GCM)
+	return &keys{send: send, recv: recv, sendV: sendV, recvV: recvV}, nil
 }
 
 // newSession makes the session of a handshake in which this end announced
@@ -693,7 +714,7 @@ func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version 
 		return nil, err
 	}
 	s := &Session{id: sid, initiator: initiator, version: version, caps: caps, peer: peer}
-	s.phase[0] = k
+	s.phase[0].Store(k)
 	if caps&CapPQ != 0 {
 		// The capabilities are part of what this key says was agreed, so two ends
 		// that disagree about them derive different chains.

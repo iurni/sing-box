@@ -72,14 +72,30 @@ type Stream struct {
 	wantReset                        bool
 	cut                              bool // and it goes behind what was written (Cut)
 	stopped                          bool // closed here, and the far end still sends: it is reset, behind what was written and the end of it
+	closingMarked                    bool // counted in c.closingStreams for reap() fast path
 	resetCode                        byte
 	err                              error
 	readDeadline                     time.Time
 	deadlineTimer                    *time.Timer
 
-	dgIn   [][]byte // datagrams arrived and unread (datagram.go)
-	dgHeld int      // their bytes
-	dgRead bool     // somebody has asked for one
+	dgIn     [][]byte // datagrams arrived and unread (datagram.go)
+	dgInHead int      // index of oldest unread datagram in dgIn
+	dgHeld   int      // their bytes
+	dgRead   bool     // somebody has asked for one
+}
+
+func (s *Stream) markClosingLocked() {
+	if !s.closingMarked {
+		s.closingMarked = true
+		s.c.closingStreams.Add(1)
+	}
+}
+
+func (s *Stream) stopDeadlineTimerLocked() {
+	if s.deadlineTimer != nil {
+		s.deadlineTimer.Stop()
+		s.deadlineTimer = nil
+	}
 }
 
 // newStream is called with the connection's mu held.
@@ -205,6 +221,7 @@ func (s *Stream) waitRead() error {
 func (s *Stream) CloseWrite() error {
 	s.mu.Lock()
 	s.writeClosed = true
+	s.markClosingLocked()
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.c.signal()
@@ -217,6 +234,8 @@ func (s *Stream) Close() error {
 	s.mu.Lock()
 	s.writeClosed = true
 	s.readClosed = true
+	s.markClosingLocked()
+	s.stopDeadlineTimerLocked()
 	if !s.resetRecv && !s.resetSent {
 		s.consumed += uint64(s.readQ.len())
 	}
@@ -236,6 +255,8 @@ func (s *Stream) Reset(code byte) {
 	if s.err == nil {
 		s.err = ErrReset
 	}
+	s.markClosingLocked()
+	s.stopDeadlineTimerLocked()
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.c.signal()
@@ -251,6 +272,8 @@ func (s *Stream) Cut() {
 	if s.err == nil {
 		s.err = ErrReset
 	}
+	s.markClosingLocked()
+	s.stopDeadlineTimerLocked()
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.c.signal()
@@ -261,6 +284,7 @@ func (s *Stream) fail(err error) {
 	if s.err == nil {
 		s.err = err
 	}
+	s.stopDeadlineTimerLocked()
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
@@ -270,22 +294,34 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.readDeadline = t
+	if t.IsZero() {
+		if s.deadlineTimer != nil {
+			s.deadlineTimer.Stop()
+		}
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		if s.deadlineTimer != nil {
+			s.deadlineTimer.Stop()
+		}
+		s.cond.Broadcast()
+		return nil
+	}
 	if s.deadlineTimer != nil {
-		s.deadlineTimer.Stop()
-		s.deadlineTimer = nil
+		s.deadlineTimer.Reset(d)
+		return nil
 	}
-	if !t.IsZero() {
-		// Held by it, a stream nobody waits on any more, and all its connection, stayed
-		// until the timer went off, and stopped as well: the runtime keeps those for a while.
-		w := weak.Make(s)
-		s.deadlineTimer = time.AfterFunc(time.Until(t), func() {
-			if s := w.Value(); s != nil {
-				s.mu.Lock()
-				s.cond.Broadcast()
-				s.mu.Unlock()
-			}
-		})
-	}
+	// Held by it, a stream nobody waits on any more, and all its connection, stayed
+	// until the timer went off, and stopped as well: the runtime keeps those for a while.
+	w := weak.Make(s)
+	s.deadlineTimer = time.AfterFunc(d, func() {
+		if s := w.Value(); s != nil {
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		}
+	})
 	return nil
 }
 

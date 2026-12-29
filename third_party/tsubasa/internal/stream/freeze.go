@@ -165,7 +165,7 @@ func (c *Conn) freeze() *Frozen {
 		LastMember: c.lastMember, PeerMark: c.peerMark,
 		Top: c.arr.top, Base: c.store.base, Gone: map[uint64]uint64{},
 	}
-	for _, w := range c.ctrl {
+	for _, w := range c.ctrl[c.ctrlHead:] {
 		f.Said = append(f.Said, frozenWord{w.typ, w.id, w.max, w.off, w.code})
 	}
 	c.mu.Lock()
@@ -229,7 +229,7 @@ func (s *Stream) freeze() frozenStream {
 		ReadClosed: s.readClosed, Fin: s.finRecv, FinAt: s.recvFinOff,
 		ResetSent: s.resetSent, ResetRecv: s.resetRecv, ResetAcked: s.resetAcked, WantReset: s.wantReset, ResetCode: s.resetCode,
 		Cut: s.cut, Stopped: s.stopped,
-		Datagrams: s.dgIn,
+		Datagrams: s.dgIn[s.dgInHead:],
 	}
 	for _, g := range s.segs {
 		f.Ahead = append(f.Ahead, frozenBytes{g.off, g.b})
@@ -257,6 +257,7 @@ func Thaw(cfg Config, f *Frozen) (*Conn, []*Stream) {
 	for id, high := range f.Gone {
 		c.forgotten[id] = goneStream{now, high}
 	}
+	c.forgottenCount = len(c.forgotten)
 	var open []*Stream
 	for i := range f.Streams {
 		s := thawStream(c, &f.Streams[i])
@@ -321,6 +322,9 @@ func thawStream(c *Conn, f *frozenStream) *Stream {
 	s.resetSent, s.resetRecv, s.resetAcked, s.wantReset, s.resetCode = f.ResetSent, f.ResetRecv, f.ResetAcked, f.WantReset, f.ResetCode
 	if s.cut, s.stopped = f.Cut, f.Stopped; s.resetSent || s.resetRecv || s.wantReset || s.cut {
 		s.err = ErrReset
+	}
+	if s.writeClosed || s.readClosed || s.resetSent || s.resetRecv || s.wantReset || s.cut || s.finRecv {
+		s.markClosingLocked()
 	}
 	s.dgIn = f.Datagrams
 	for _, p := range s.dgIn {

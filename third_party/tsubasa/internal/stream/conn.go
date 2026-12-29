@@ -59,6 +59,9 @@ type Config struct {
 	// path's account counts datagrams whole, and what the connection sends
 	// is paced and held to the window by the same count.
 	Overhead int
+	// Datagram, when set, is the single-datagram fast path of Datagrams without
+	// allocating a [][]byte wrapper slice.
+	Datagram func(stream uint64, p []byte) bool
 	// Datagrams, when set, has the tunnel carry datagrams of the stream so numbered as packets
 	// of its own, and says whether it does: the peer hands them to Conn.Datagram.
 	Datagrams func(stream uint64, ps [][]byte) bool
@@ -251,12 +254,13 @@ type Conn struct {
 	there  atomic.Bool   // the far end has said that it ended
 	accept chan struct{} // opened has some
 
-	mu      sync.Mutex // guards streams, theirs, opened, nextID, closed
-	streams map[uint64]*Stream
-	theirs  int       // how many of them the peer opened
-	opened  []*Stream // those of them still to be accepted
-	nextID  uint64
-	closed  bool
+	mu             sync.Mutex // guards streams, theirs, opened, nextID, closed
+	streams        map[uint64]*Stream
+	theirs         int          // how many of them the peer opened
+	opened         []*Stream    // those of them still to be accepted
+	nextID         uint64
+	closed         bool
+	closingStreams atomic.Int32 // streams with any closing/reset/fin flag set (reap fast path)
 
 	// Everything below belongs to the connection's goroutine.
 	pn      uint64
@@ -308,6 +312,7 @@ type Conn struct {
 	connRecvd    uint64 // highest offsets received, summed over streams
 	connConsumed uint64
 	ctrl         []ctrlFrame
+	ctrlHead     int
 
 	lastRecv     time.Time // when a packet last arrived
 	lastSendAt   time.Time // when an ack-eliciting packet last went out
@@ -340,13 +345,20 @@ type Conn struct {
 	records      []sentPacket // for the packets to come, made many at a time
 	headLen      int          // the bytes of the packet being built that every packet begins with
 	shorts       bool         // its peer reads the short forms (Config.Reads312)
+	turn312      bool         // Config.Reads312 cached once per Conn.run turn
+	turn310      bool         // Config.Reads310 cached once per Conn.run turn
+	capsSet      bool         // turn312/turn310 initialized for this turn
 	last         int          // where in it a LAST begins, if it has one
 	sendErrAt    time.Time    // when a failed Send was last logged
 	sendErrCount int
 
+	tallyScratch   tally // reused across incoming TALLY frames in Conn.run()
+	forgottenCount int   // mirrors len(c.forgotten) for reap() fast path
+
 	odds      odds
 	back      lossShare     // what the way back loses, to size by until a path has counted anything of its own (sizing)
 	dgOut     []outDatagram // datagrams queued to go (datagram.go), under mu
+	dgOutHead int           // index of oldest queued datagram in dgOut, under mu
 	dgWait    atomic.Bool   // there are some
 	dgSent    uint64        // under mu
 	dgDropped uint64        // under mu
@@ -776,7 +788,7 @@ func (c *Conn) dump(now time.Time) string {
 	fmt.Fprintf(&b, "path round %d filled %v sender-limited until %d (delivered %d)\n", v.Round, v.Filled, v.LimitedUntil, v.Delivered)
 	fmt.Fprintf(&b, "pn %d on the path %d window %d unsettled %d (%d B) srtt %v minrtt %v pto#%d probes %d ping %v rate %s bw %.0f nextSend %v lastRecv %v ago lossTime %v ackDue %v ctrl %d conn sent %d/%d recv %d/%d",
 		c.pn, v.InFlight, v.Window, len(c.unacked), c.listed, v.SRTT, v.MinRTT, c.ptoCount, c.probesDue, c.pingDue, v.Mode, v.Bandwidth,
-		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
+		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl)-c.ctrlHead, c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
 	fmt.Fprintf(&b, "\nstripes %d not whole, %d being sent repairs, loss %.3f | receiving from %d: %d packets tracked, %d bytes kept, %d stripes known",
 		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.slots), c.store.held, len(c.sets))
 	for i, s := range c.stripes {
@@ -986,6 +998,7 @@ func (c *Conn) run() {
 	defer c.aside.ends()
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
+	timerDue := time.Now().Add(time.Hour)
 	var in []arrived // taken from c.in, and looked at up to next
 	next := 0
 	for {
@@ -993,6 +1006,7 @@ func (c *Conn) run() {
 		case <-c.in.ready:
 			c.turns[0]++
 			c.rested = false
+			c.refreshCaps()
 			// All that waits was here by now: the clock read again would only
 			// add to a packet's round trip the time the others took.
 			now := time.Now()
@@ -1039,12 +1053,14 @@ func (c *Conn) run() {
 			return
 		case <-t.C:
 			c.turns[1]++
+			timerDue = time.Time{}
 		case <-c.done:
 			if c.tell {
 				c.sayFarewell()
 			}
 			return
 		}
+		c.refreshCaps()
 		now := time.Now()
 		c.takeSent(now)
 		c.look()
@@ -1060,7 +1076,14 @@ func (c *Conn) run() {
 			c.spare.trim()
 			c.trimmed, c.most = now, c.most/2
 		}
-		t.Reset(c.nextDeadline(time.Now()))
+		now2 := time.Now()
+		d := c.nextDeadline(now2)
+		want := now2.Add(d)
+		if timerDue.IsZero() || !now2.Before(timerDue) || want.Before(timerDue) ||
+			(timerDue.Sub(now2) < 50*time.Millisecond && want.Sub(timerDue) > 50*time.Millisecond) {
+			t.Reset(d)
+			timerDue = want
+		}
 	}
 }
 
@@ -1077,6 +1100,12 @@ func (c *Conn) rest() {
 	c.rested = true
 	c.in.rest()
 	c.spare.b, c.spare.least, c.most = nil, 0, 0
+	if cap(c.tallyScratch.stripes) > stripesNamed {
+		c.tallyScratch.stripes = nil
+	}
+	if len(c.unacked) == 0 && cap(c.unacked) > 64 {
+		c.unacked = nil
+	}
 	// The peer says with its next packet up to where all is done with. What is here without
 	// a gap is, but for what a stripe that has not been found whole may still want.
 	w := c.store.base
@@ -1102,7 +1131,7 @@ func (c *Conn) rest() {
 // until the stripe it is of is whole.
 func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 	var room [inlineFrames]frame
-	pn, below, frames, err := parsePacketInto(p, room[:])
+	pn, below, frames, err := parsePacketInto(p, room[:], &c.tallyScratch)
 	if err != nil || below > pn {
 		return false
 	}
@@ -1221,7 +1250,7 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int, brief bool) {
 // but the path lost it: it is not acknowledged as one that arrived.
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
 	var room [inlineFrames]frame
-	pn, _, frames, err := parsePacketInto(b, room[:])
+	pn, _, frames, err := parsePacketInto(b, room[:], nil)
 	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0) { // its stripe is whole: where it was in it no longer matters
 		return
 	}
@@ -1315,6 +1344,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			if s := c.stream(f.id); s != nil {
 				s.mu.Lock()
 				s.resetRecv = true
+				s.markClosingLocked()
 				s.writeOffLocked()
 				s.mu.Unlock()
 				s.fail(ErrReset)
@@ -1333,6 +1363,7 @@ func (c *Conn) givenUp(id uint64, now time.Time) {
 	defer c.mu.Unlock()
 	if _, gone := c.forgotten[id]; !gone && (id%2 == 1) != c.cfg.Client {
 		c.forgotten[id] = goneStream{at: now}
+		c.forgottenCount = len(c.forgotten)
 	}
 }
 
@@ -1351,6 +1382,7 @@ func (c *Conn) peerStream(id uint64) *Stream {
 		// Refused, and said to be; what it sends all the same is given back to the
 		// connection's window (lateData).
 		c.forgotten[id] = goneStream{at: time.Now()}
+		c.forgottenCount = len(c.forgotten)
 		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: id, code: 1})
 	}
 	return s
@@ -1419,6 +1451,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	}
 	if fin {
 		s.finRecv, s.recvFinOff = true, end
+		s.markClosingLocked()
 	}
 	if end > s.recvNext && len(data) > 0 {
 		if off > s.recvNext {
@@ -1743,7 +1776,7 @@ func (c *Conn) hasUnsent() bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.dgOut) > 0 {
+	if len(c.dgOut) > c.dgOutHead {
 		return true
 	}
 	for _, s := range c.streams {
@@ -1766,11 +1799,11 @@ func (c *Conn) reporting() {
 }
 
 func (c *Conn) wantSend() bool {
-	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || len(c.supply) > 0 {
+	if len(c.ctrl) > c.ctrlHead || c.probesDue > 0 || c.pingDue || len(c.supply) > 0 {
 		return true
 	}
 	c.mu.Lock()
-	if len(c.dgOut) > 0 {
+	if len(c.dgOut) > c.dgOutHead {
 		c.mu.Unlock()
 		return true
 	}
@@ -2322,11 +2355,13 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		s.mu.Unlock()
 		c.resetStream(s, code)
 	}
-	c.mu.Lock()
-	for _, d := range c.dgOut {
-		c.backlog += uint64(len(d.b))
+	if c.dgWait.Load() {
+		c.mu.Lock()
+		for _, d := range c.dgOut[c.dgOutHead:] {
+			c.backlog += uint64(len(d.b))
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
 	c.connConsumed = c.connConsumedBase + consumed
 	if next := c.connConsumed + c.cfg.ConnWindow; next >= c.connRecvMax+max(c.free()/creditStep, 1) {
 		c.connRecvMax = next
@@ -2375,8 +2410,8 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 			c.windowsDue = false
 		}
 	}
-	for len(c.ctrl) > 0 {
-		f := c.ctrl[0]
+	for c.ctrlHead < len(c.ctrl) {
+		f := c.ctrl[c.ctrlHead]
 		var nb []byte
 		switch f.typ {
 		case fMaxData:
@@ -2391,7 +2426,15 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 		}
 		b = nb
 		frames = append(frames, sentFrame{typ: f.typ, id: f.id})
-		c.ctrl = c.ctrl[1:]
+		c.ctrlHead++
+	}
+	if c.ctrlHead == len(c.ctrl) {
+		c.ctrl = c.ctrl[:0]
+		c.ctrlHead = 0
+	} else if c.ctrlHead >= 16 && c.ctrlHead*2 >= len(c.ctrl) {
+		n := copy(c.ctrl, c.ctrl[c.ctrlHead:])
+		c.ctrl = c.ctrl[:n]
+		c.ctrlHead = 0
 	}
 	if !c.reads312() {
 		b, frames = c.fillDatagrams(b, maxPacket, frames)
@@ -2511,6 +2554,7 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 	s.mu.Lock()
 	already := s.resetSent
 	s.resetSent = true
+	s.markClosingLocked()
 	s.writeOffLocked()
 	s.mu.Unlock()
 	if !already {
@@ -2521,16 +2565,22 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 
 // reap forgets streams that are finished both ways.
 func (c *Conn) reap() {
+	if c.closingStreams.Load() == 0 && c.forgottenCount <= 1024 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, s := range c.streams {
 		s.mu.Lock()
 		done := s.finished()
-		consumed, high := s.consumedTotal(), s.recvHigh
+		consumed, high, marked := s.consumedTotal(), s.recvHigh, s.closingMarked
 		s.mu.Unlock()
 		if done {
 			c.connConsumedBase += consumed
 			delete(c.streams, id)
+			if marked {
+				c.closingStreams.Add(-1)
+			}
 			if (id%2 == 1) != c.cfg.Client {
 				c.theirs--
 			}
@@ -2545,6 +2595,7 @@ func (c *Conn) reap() {
 			}
 		}
 	}
+	c.forgottenCount = len(c.forgotten)
 }
 
 // lateData takes what arrives for a stream forgotten here as read: the peer

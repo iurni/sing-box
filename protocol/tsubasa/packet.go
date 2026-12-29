@@ -50,6 +50,11 @@ var (
 	_ relay.ReadWaker = (*nopPacketIO)(nil)
 )
 
+var (
+	zeroTCPAddr = &net.TCPAddr{IP: net.IPv4zero}
+	zeroUDPAddr = &net.UDPAddr{IP: net.IPv4zero}
+)
+
 // streamConn wraps a tsubasa TCP stream so LocalAddr/RemoteAddr return valid
 // network addresses for SOCKS5/HTTP inbounds instead of synthetic stream labels,
 // while preserving half-close via CloseWrite.
@@ -60,10 +65,13 @@ type streamConn struct {
 	onClose    func()
 }
 
-var _ N.WriteCloser = (*streamConn)(nil)
+var (
+	_ N.ExtendedConn = (*streamConn)(nil)
+	_ N.WriteCloser  = (*streamConn)(nil)
+)
 
 func newStreamConn(conn net.Conn, remote M.Socksaddr, onClose func()) *streamConn {
-	var remoteAddr net.Addr = &net.TCPAddr{IP: net.IPv4zero}
+	var remoteAddr net.Addr = zeroTCPAddr
 	if remote.IsValid() {
 		if remote.IsDomain() {
 			remoteAddr = remote
@@ -78,8 +86,25 @@ func newStreamConn(conn net.Conn, remote M.Socksaddr, onClose func()) *streamCon
 	}
 }
 
+func (c *streamConn) ReadBuffer(buffer *buf.Buffer) error {
+	n, err := c.Conn.Read(buffer.FreeBytes())
+	if n > 0 {
+		buffer.Extend(n)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+	}
+	return err
+}
+
+func (c *streamConn) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	_, err := c.Conn.Write(buffer.Bytes())
+	return err
+}
+
 func (c *streamConn) LocalAddr() net.Addr {
-	return &net.TCPAddr{IP: net.IPv4zero}
+	return zeroTCPAddr
 }
 
 func (c *streamConn) RemoteAddr() net.Addr {
@@ -175,7 +200,7 @@ func (c *boundDatagramConn) Close() error {
 }
 
 func (c *boundDatagramConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4zero}
+	return zeroUDPAddr
 }
 
 func (c *boundDatagramConn) RemoteAddr() net.Addr {
@@ -241,7 +266,7 @@ func (c *inboundPacketConn) Close() error {
 }
 
 func (c *inboundPacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4zero}
+	return zeroUDPAddr
 }
 
 func (c *inboundPacketConn) SetDeadline(t time.Time) error {
@@ -263,20 +288,24 @@ type outboundPacketConn struct {
 	udpTimeout time.Duration
 	onClose    func()
 
-	recvCh chan receivedDatagram
-	closed chan struct{}
-	flowWG sync.WaitGroup
+	recvCh     chan receivedDatagram
+	closed     chan struct{}
+	closedFlag atomic.Bool
+	flowWG     sync.WaitGroup
 
-	mu           sync.Mutex
-	isClosed     bool
-	flows        map[M.Socksaddr]*udpFlowEntry
+	mu       sync.RWMutex
+	isClosed bool
+	flows    map[M.Socksaddr]*udpFlowEntry
+
+	deadlineMu   sync.Mutex
 	readDeadline time.Time
+	hasDeadline  atomic.Bool
 	deadlineWake chan struct{}
 }
 
 type receivedDatagram struct {
-	buffer *buf.Buffer
-	source M.Socksaddr
+	payload []byte
+	source  M.Socksaddr
 }
 
 type udpFlowEntry struct {
@@ -303,20 +332,17 @@ func newOutboundPacketConn(client *relay.Client, udpTimeout time.Duration, onClo
 
 func (c *outboundPacketConn) getOrOpenFlow(destination M.Socksaddr) (*udpFlowEntry, error) {
 	now := time.Now().UnixNano()
-	c.mu.Lock()
+	c.mu.RLock()
 	if c.isClosed {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return nil, net.ErrClosed
 	}
 	if entry, ok := c.flows[destination]; ok {
 		entry.lastUsed.Store(now)
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return entry, nil
 	}
-	if len(c.flows) >= maxUDPTargets {
-		c.evictOldestLocked()
-	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	flow, err := c.client.OpenUDP(destination.String())
 	if err != nil {
@@ -378,17 +404,30 @@ func (c *outboundPacketConn) removeFlow(destination M.Socksaddr, entry *udpFlowE
 func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlowEntry) {
 	defer c.flowWG.Done()
 	defer c.removeFlow(destination, entry)
+	if c.udpTimeout > 0 {
+		_ = entry.flow.SetReadDeadline(time.Now().Add(c.udpTimeout))
+	}
 	for {
 		select {
 		case <-c.closed:
 			return
 		default:
 		}
-		if c.udpTimeout > 0 {
-			_ = entry.flow.SetReadDeadline(time.Now().Add(c.udpTimeout))
-		}
 		pkt, err := entry.flow.ReadDatagram()
 		if err != nil {
+			if c.udpTimeout > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+				now := time.Now()
+				lastNS := entry.lastUsed.Load()
+				idle := now.Sub(time.Unix(0, lastNS))
+				if idle < 0 {
+					entry.lastUsed.CompareAndSwap(lastNS, now.UnixNano())
+					idle = 0
+				}
+				if idle < c.udpTimeout {
+					_ = entry.flow.SetReadDeadline(now.Add(c.udpTimeout - idle))
+					continue
+				}
+			}
 			return
 		}
 		select {
@@ -397,15 +436,11 @@ func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlo
 		default:
 		}
 		entry.lastUsed.Store(time.Now().UnixNano())
-		b := buf.NewSize(len(pkt))
-		_, _ = b.Write(pkt)
 		select {
 		case <-c.closed:
-			b.Release()
 			return
-		case c.recvCh <- receivedDatagram{buffer: b, source: destination}:
+		case c.recvCh <- receivedDatagram{payload: pkt, source: destination}:
 		default:
-			b.Release()
 			// Drop on full queue to avoid blocking the session receive loop.
 		}
 	}
@@ -413,22 +448,43 @@ func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlo
 
 func (c *outboundPacketConn) nextDatagram() (receivedDatagram, error) {
 	for {
-		c.mu.Lock()
-		if c.isClosed {
-			c.mu.Unlock()
+		if c.closedFlag.Load() {
 			return receivedDatagram{}, net.ErrClosed
 		}
+		if !c.hasDeadline.Load() {
+			select {
+			case pkt := <-c.recvCh:
+				return pkt, nil
+			default:
+			}
+		}
+
+		c.deadlineMu.Lock()
 		deadline := c.readDeadline
 		wake := c.deadlineWake
-		c.mu.Unlock()
+		c.deadlineMu.Unlock()
+
+		if c.closedFlag.Load() {
+			return receivedDatagram{}, net.ErrClosed
+		}
+
+		var wait time.Duration
+		if !deadline.IsZero() {
+			wait = time.Until(deadline)
+			if wait <= 0 {
+				return receivedDatagram{}, os.ErrDeadlineExceeded
+			}
+		}
+
+		select {
+		case pkt := <-c.recvCh:
+			return pkt, nil
+		default:
+		}
 
 		var timer *time.Timer
 		var timerCh <-chan time.Time
 		if !deadline.IsZero() {
-			wait := time.Until(deadline)
-			if wait <= 0 {
-				return receivedDatagram{}, os.ErrDeadlineExceeded
-			}
 			timer = time.NewTimer(wait)
 			timerCh = timer.C
 		}
@@ -459,12 +515,10 @@ func (c *outboundPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error)
 	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	defer pkt.buffer.Release()
-	payload := pkt.buffer.Bytes()
-	if len(payload) > buffer.FreeLen() {
+	if len(pkt.payload) > buffer.FreeLen() {
 		return M.Socksaddr{}, io.ErrShortBuffer
 	}
-	if _, err = buffer.Write(payload); err != nil {
+	if _, err = buffer.Write(pkt.payload); err != nil {
 		return M.Socksaddr{}, err
 	}
 	return pkt.source, nil
@@ -496,19 +550,17 @@ func (c *outboundPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	defer pkt.buffer.Release()
 	var from net.Addr
 	if pkt.source.IsDomain() {
 		from = pkt.source
 	} else {
 		from = pkt.source.UDPAddr()
 	}
-	payload := pkt.buffer.Bytes()
-	if len(payload) > len(p) {
-		copy(p, payload)
+	if len(pkt.payload) > len(p) {
+		copy(p, pkt.payload)
 		return len(p), from, io.ErrShortBuffer
 	}
-	return copy(p, payload), from, nil
+	return copy(p, pkt.payload), from, nil
 }
 
 func (c *outboundPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -538,6 +590,7 @@ func (c *outboundPacketConn) Close() error {
 		return nil
 	}
 	c.isClosed = true
+	c.closedFlag.Store(true)
 	close(c.closed)
 	flows := make([]*udpFlowEntry, 0, len(c.flows))
 	for _, entry := range c.flows {
@@ -551,10 +604,7 @@ func (c *outboundPacketConn) Close() error {
 	c.flowWG.Wait()
 	for {
 		select {
-		case pkt := <-c.recvCh:
-			if pkt.buffer != nil {
-				pkt.buffer.Release()
-			}
+		case <-c.recvCh:
 		default:
 			if c.onClose != nil {
 				c.onClose()
@@ -565,7 +615,7 @@ func (c *outboundPacketConn) Close() error {
 }
 
 func (c *outboundPacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4zero}
+	return zeroUDPAddr
 }
 
 func (c *outboundPacketConn) SetDeadline(t time.Time) error {
@@ -573,11 +623,12 @@ func (c *outboundPacketConn) SetDeadline(t time.Time) error {
 }
 
 func (c *outboundPacketConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
+	c.deadlineMu.Lock()
 	c.readDeadline = t
+	c.hasDeadline.Store(!t.IsZero())
 	close(c.deadlineWake)
 	c.deadlineWake = make(chan struct{})
-	c.mu.Unlock()
+	c.deadlineMu.Unlock()
 	return nil
 }
 

@@ -101,7 +101,20 @@ func appendTally(b []byte, t *tally) []byte {
 
 // readTally reads what appendTally wrote, or nil.
 func readTally(r *reader) *tally {
-	t := &tally{largest: r.uv()}
+	return readTallyInto(r, nil)
+}
+
+// readTallyInto parses a TALLY frame into dst (when non-nil, reusing dst.stripes)
+// to avoid per-packet allocations on the receive path.
+func readTallyInto(r *reader, dst *tally) *tally {
+	t := dst
+	if t == nil {
+		t = &tally{}
+	} else {
+		t.stripes = t.stripes[:0]
+		t.more = false
+	}
+	t.largest = r.uv()
 	settled, next := r.uv(), r.uv()
 	n := r.uv()
 	if r.err != nil || settled > t.largest+1 || next > t.largest+1 || n>>1 > stripesAll {
@@ -109,8 +122,8 @@ func readTally(r *reader) *tally {
 	}
 	t.settled, t.next, t.more = t.largest+1-settled, t.largest+1-next, n&1 != 0
 	// Each stripe takes at least two bytes: a gap and a count.
-	if count := int(n >> 1); count != 0 && count <= len(r.b)/2 {
-		t.stripes = make([]heldStripe, 0, count)
+	if count := int(n >> 1); count != 0 && count <= len(r.b)/2 && cap(t.stripes) < count {
+		t.stripes = make([]heldStripe, 0, max(count, stripesNamed))
 	}
 	prev := t.largest
 	for i := uint64(0); i < n>>1; i++ {
@@ -363,6 +376,8 @@ func (a *arrivals) settleTo(w uint64) (lost bool) {
 		lost = true
 		a.gone += n - uint64(len(a.here))
 		a.here = a.here[:0]
+	} else if n == uint64(len(a.here)) {
+		a.here = a.here[:0]
 	} else {
 		a.here = a.here[n:]
 	}
@@ -548,7 +563,14 @@ func (c *Conn) settle(t *tally) {
 	if n == 0 {
 		return
 	}
-	c.unacked = c.unacked[n:]
+	if n == len(c.unacked) {
+		clear(c.unacked)
+		c.unacked = c.unacked[:0]
+	} else {
+		rem := copy(c.unacked, c.unacked[n:])
+		clear(c.unacked[rem:])
+		c.unacked = c.unacked[:rem]
+	}
 	c.listed -= sent
 	c.settled += uint64(sent)
 	c.compact()

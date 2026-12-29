@@ -584,8 +584,13 @@ func (l *Link) sealAs(dst []byte, path uint8, pl []byte, flags byte, traffic, fi
 				at = time.Now()
 			}
 			if room := l.roomBehind(len(pl)); room > 0 {
-				if fields := l.gather(path, at, room, false); len(fields) > 0 {
-					pl = frame.Join(pl, fields)
+				var fieldsBuf [256]byte
+				if fields := l.gatherInto(fieldsBuf[:0], path, at, room, false); len(fields) > 0 {
+					if dst != nil && cap(pl) >= len(pl)+len(fields)+2 {
+						pl = frame.AppendJoin(pl, fields)
+					} else {
+						pl = frame.Join(pl, fields)
+					}
 				}
 			}
 		}
@@ -687,10 +692,106 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 		l.crosses(now)
 	}
 
-	chunks, short, err := planned(p, l.heads().data, len(app))
+	var chunkBuf [4]sizing.Chunk
+	chunks, short, err := plannedInto(chunkBuf[:0], p, l.heads().data, len(app))
 	if err != nil {
 		return nil, err
 	}
+	return l.encodePrepared(app, p, fecOn, chunks, short, now)
+}
+
+// AppendData encodes one application datagram consisting of prefix followed by
+// body. When it fits in a single unfragmented datagram without legacy
+// generation FEC, it builds and seals the packet in place onto dst (preserving
+// len(dst) bytes of leading headroom, like AppendStream) and returns it as
+// wire alongside any triggered FEC repairs in extra. Otherwise wire is nil and
+// all sealed datagrams are returned in extra.
+func (l *Link) AppendData(dst, prefix, body []byte) (wire []byte, extra [][]byte, err error) {
+	appLen := len(prefix) + len(body)
+	if appLen > 0xFFFF {
+		return nil, nil, fmt.Errorf("link: datagram %d B exceeds 65535", appLen)
+	}
+	if l.PQPending() {
+		return nil, nil, ErrNotReady // nothing of the application's goes out under the first keys
+	}
+	if d := l.wantThen.Load(); d != 0 && l.wantThen.CompareAndSwap(d, 0) {
+		l.WantReports(time.Duration(d))
+	}
+	l.pmu.RLock()
+	p := l.p
+	fecOn := l.fecOn
+	l.pmu.RUnlock()
+	var now time.Time
+	if l.ps.watched() || fecOn {
+		now = time.Now()
+	}
+	if l.ps.watched() {
+		l.crosses(now)
+	}
+
+	var chunkBuf [4]sizing.Chunk
+	chunks, short, err := plannedInto(chunkBuf[:0], p, l.heads().data, appLen)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(chunks) != 1 || chunks[0].Frag || (fecOn && l.along == nil) {
+		app := make([]byte, appLen)
+		copy(app, prefix)
+		copy(app[len(prefix):], body)
+		extra, err = l.encodePrepared(app, p, fecOn, chunks, short, now)
+		return nil, extra, err
+	}
+
+	seq := l.sendSeq.Add(1) - 1
+	head := l.sess.HeaderSize()
+	srcHdr := 0
+	if l.along != nil {
+		srcHdr = frame.SourceHdr
+	}
+	innerNeed := max(chunks[0].PadTo, frame.DataHdr+appLen)
+	dst = slices.Grow(dst, l.sess.Overhead()+srcHdr+innerNeed)
+	at := len(dst) + head
+	innerAt := at + srcHdr
+	var f []byte
+	if short {
+		f = frame.AppendDataShort2(dst[:innerAt], prefix, body, seq)
+	} else if f, err = frame.AppendData2(dst[:innerAt], prefix, body, seq, chunks[0].PadTo); err != nil {
+		return nil, nil, err
+	}
+
+	if l.along != nil {
+		a := l.along
+		if !a.wants.Load() && !a.wants.Swap(true) {
+			l.WantReports(alongReports)
+		}
+		if now.IsZero() {
+			now = time.Now()
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		a.gap = max(min(now.Sub(a.last), alongLater), a.gap-a.gap/16)
+		a.last = now
+		n := a.sent.AddCopy(f[innerAt:], now)
+		frame.PutSource(f[at:], uint32(n))
+		wire, _ = l.sealAs(dst, l.ps.pick(), f[at:], 0, true, false, now)
+		l.nSourcesSealed.Add(1)
+		l.sizeAlong(now)
+		for a.credit += a.share; a.credit >= 1; a.credit-- {
+			extra = append(extra, l.repairAlong(n, a.sent.Since(now.Add(-alongBack), &a.back), a.share, a.reads, now)...)
+		}
+		if l.harqTokens += l.harq.Share; l.harqTokens > harqBurst {
+			l.harqTokens = harqBurst
+		}
+		a.open, a.later = true, false
+		l.By(now.Add(a.wait()))
+		return wire, extra, nil
+	}
+
+	wire, _ = l.sealAs(dst, l.ps.pick(), f[at:], 0, true, false, now)
+	return wire, nil, nil
+}
+
+func (l *Link) encodePrepared(app []byte, p sizing.Params, fecOn bool, chunks []sizing.Chunk, short bool, now time.Time) ([][]byte, error) {
 	room := 0
 	if l.along != nil {
 		room = frame.SourceHdr
@@ -797,7 +898,8 @@ func (l *Link) Whole(n int) bool {
 	l.pmu.RLock()
 	p := l.p
 	l.pmu.RUnlock()
-	chunks, _, err := planned(p, l.heads().data, n)
+	var chunkBuf [2]sizing.Chunk
+	chunks, _, err := plannedInto(chunkBuf[:0], p, l.heads().data, n)
 	return err == nil && len(chunks) == 1 && !chunks[0].Frag
 }
 
@@ -1048,7 +1150,8 @@ func (l *Link) AppendStream(dst []byte, path uint8, token uint32, pkt []byte, fi
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
-	chunks, short, err := planned(l.wholeParams(frame.StreamHdr), l.streamHdr(token), len(pkt))
+	var chunkBuf [2]sizing.Chunk
+	chunks, short, err := plannedInto(chunkBuf[:0], l.wholeParams(frame.StreamHdr), l.streamHdr(token), len(pkt))
 	if err != nil {
 		return nil, err
 	}
@@ -1080,7 +1183,8 @@ func (l *Link) EncodeMap(msgs []byte) ([]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
-	chunks, err := l.wholeParams(frame.MapHdr).Plan(len(msgs))
+	var chunkBuf [2]sizing.Chunk
+	chunks, err := l.wholeParams(frame.MapHdr).PlanInto(chunkBuf[:0], len(msgs))
 	if err != nil {
 		return nil, err
 	}
@@ -1115,7 +1219,8 @@ func (l *Link) EncodeVia(node [8]byte, how uint8, datagram []byte) ([]byte, erro
 	}
 	p := l.wholeParams(frame.ViaHdr)
 	p.MaxWire += l.viaRoom
-	chunks, err := p.Plan(len(datagram))
+	var chunkBuf [2]sizing.Chunk
+	chunks, err := p.PlanInto(chunkBuf[:0], len(datagram))
 	if err != nil {
 		return nil, err
 	}
@@ -1138,17 +1243,17 @@ func (l *Link) EncodeVia(node [8]byte, how uint8, datagram []byte) ([]byte, erro
 // ErrNoWay is of a datagram to go by a path that ends at the peer, when none does.
 var ErrNoWay = errors.New("link: no path to the peer but by way of another node")
 
-// planned is p.Plan of n bytes for a frame whose header is p's or, in its short form, hdr
-// long: in that one, unless it is to be padded, which only the other tells from data.
-func planned(p sizing.Params, hdr, n int) (chunks []sizing.Chunk, short bool, err error) {
+// plannedInto is p.PlanInto of n bytes for a frame whose header is p's or, in its short form,
+// hdr long: in that one, unless it is to be padded, which only the other tells from data.
+func plannedInto(dst []sizing.Chunk, p sizing.Params, hdr, n int) (chunks []sizing.Chunk, short bool, err error) {
 	long := p.DataHdr
 	if p.DataHdr = hdr; hdr < long {
-		if chunks, err = p.Plan(n); err != nil || len(chunks) != 1 || chunks[0].Frag || chunks[0].PadTo == hdr+n {
+		if chunks, err = p.PlanInto(dst, n); err != nil || len(chunks) != 1 || chunks[0].Frag || chunks[0].PadTo == hdr+n {
 			return chunks, true, err
 		}
 		p.DataHdr = long
 	}
-	chunks, err = p.Plan(n)
+	chunks, err = p.PlanInto(dst, n)
 	return chunks, false, err
 }
 
@@ -1316,7 +1421,8 @@ func (l *Link) sealRepairLocked(it repairItem, win sizing.Window) []byte {
 	if it.R > math.MaxUint8 {
 		hdr = frame.FecRepairHdr
 	}
-	plan, short, err := planned(rp, hdr, int(it.E))
+	var chunkBuf [2]sizing.Chunk
+	plan, short, err := plannedInto(chunkBuf[:0], rp, hdr, int(it.E))
 	if short {
 		return l.seal(frame.BuildFecRepairShort(it.Gen, it.K, uint8(it.R), it.coded))
 	}
@@ -1667,7 +1773,8 @@ func (l *Link) sealNack(entries []frame.NackEntry) []byte {
 		Policy:   sizing.PadUp,
 	}
 	padTo := frame.NackHdr + payload
-	if plan, err := rp.Plan(payload); err == nil && len(plan) == 1 {
+	var chunkBuf [2]sizing.Chunk
+	if plan, err := rp.PlanInto(chunkBuf[:0], payload); err == nil && len(plan) == 1 {
 		padTo = plan[0].PadTo
 	}
 	pl, err := frame.BuildNack(entries, padTo)
@@ -1719,8 +1826,15 @@ func (l *Link) decode(room []Event, wire []byte, now time.Time, in bool) ([]Even
 	if err != nil {
 		return nil, pk, err
 	}
-	if in && frame.TypeOf(pl) != frame.TypeStream {
-		pl = append([]byte(nil), pl...) // what is made of any other frame may be kept
+	if in {
+		// TypeStream is copied by Conn.ReceiveOn; TypeSource/TypeRepair are
+		// copied by fec.Came and routeDataInto/Reassembler; TypeNone carries
+		// only control fields copied when parsed.
+		switch frame.TypeOf(pl) {
+		case frame.TypeStream, frame.TypeSource, frame.TypeRepair, frame.TypeNone:
+		default:
+			pl = append([]byte(nil), pl...) // what is made of any other frame may be kept
+		}
 	}
 	return l.opened(room, pl, opened, wire, now)
 }
@@ -1870,7 +1984,7 @@ func (l *Link) opened(room []Event, pl []byte, packet crypto.Packet, wire []byte
 	var evs []Event
 	if f.Type == frame.TypeSource || f.Type == frame.TypeRepair {
 		if l.along != nil {
-			evs = l.routeAlong(f, now)
+			evs = l.routeAlong(room, f, now)
 		}
 	} else {
 		evs = l.route(room, f)
@@ -1939,7 +2053,7 @@ func (l *Link) route(room []Event, f frame.Frame) []Event {
 		l.nDelivered.Add(1)
 		return append(room, Event{Type: EventData, Data: f.Data, Seq: f.Seq})
 	case frame.TypeFrag:
-		evs := l.routeData(f)
+		evs := l.routeDataInto(room[:0], f)
 		l.count(evs, false)
 		return evs
 	case frame.TypeProbeReq:
@@ -1966,19 +2080,19 @@ func (l *Link) route(room []Event, f frame.Frame) []Event {
 		return append(room, Event{Type: EventVia, Data: f.Data, Node: f.Node, How: uint8(f.How)})
 	case frame.TypeFecData:
 		if l.dec == nil {
-			evs := l.routeInner(f.Data)
+			evs := l.routeInnerInto(room[:0], f.Data)
 			l.count(evs, false)
 			return evs
 		}
 		if int(f.FecIdx) >= fec.MaxGenK {
 			return nil
 		}
-		var evs []Event
+		evs := room[:0]
 		l.symbolsIn.Add(1)
 		for _, r := range l.dec.AddSource(f.FecGen, int(f.FecIdx), f.Data) {
-			e := l.routeInner(r.Payload)
-			l.count(e, r.Reconstructed)
-			evs = append(evs, e...)
+			before := len(evs)
+			evs = l.routeInnerInto(evs, r.Payload)
+			l.count(evs[before:], r.Reconstructed)
 		}
 		return evs
 	case frame.TypeFecRepair:
@@ -1988,12 +2102,12 @@ func (l *Link) route(room []Event, f frame.Frame) []Event {
 		if int(f.FecK) > fec.MaxGenK {
 			return nil
 		}
-		var evs []Event
+		evs := room[:0]
 		l.symbolsIn.Add(1)
 		for _, r := range l.dec.AddRepair(fec.RepairMeta{Gen: f.FecGen, K: f.FecK, E: f.FecE, Seed: f.FecSeed}, f.Data) {
-			e := l.routeInner(r.Payload)
-			l.count(e, r.Reconstructed)
-			evs = append(evs, e...)
+			before := len(evs)
+			evs = l.routeInnerInto(evs, r.Payload)
+			l.count(evs[before:], r.Reconstructed)
 		}
 		return evs
 	default:
@@ -2077,26 +2191,27 @@ func (l *Link) came(seq uint32) {
 	}
 }
 
-// routeData delivers a (non-FEC) DATA, or reassembles a FRAG.
-func (l *Link) routeData(f frame.Frame) []Event {
+// routeDataInto appends a (non-FEC) DATA, or reassembled FRAG, into dst.
+func (l *Link) routeDataInto(dst []Event, f frame.Frame) []Event {
 	switch f.Type {
 	case frame.TypeData:
-		return []Event{{Type: EventData, Data: append([]byte(nil), f.Data...), Seq: f.Seq}}
+		return append(dst, Event{Type: EventData, Data: append([]byte(nil), f.Data...), Seq: f.Seq})
 	case frame.TypeFrag:
 		if msg, done := l.re.Push(f); done {
-			return []Event{{Type: EventData, Data: msg, Seq: f.Seq}}
+			return append(dst, Event{Type: EventData, Data: msg, Seq: f.Seq})
 		}
 	}
-	return nil
+	return dst
 }
 
-// routeInner parses an inner frame recovered/received via FEC and routes it.
-func (l *Link) routeInner(inner []byte) []Event {
+// routeInnerInto parses an inner frame recovered/received via FEC and appends
+// resulting events into dst.
+func (l *Link) routeInnerInto(dst []Event, inner []byte) []Event {
 	f, err := frame.Parse(inner)
 	if err != nil || l.expand(&f) != nil {
-		return nil
+		return dst
 	}
-	return l.routeData(f)
+	return l.routeDataInto(dst, f)
 }
 
 // expand finds the whole of the numbers of which a frame in its short form gives the last

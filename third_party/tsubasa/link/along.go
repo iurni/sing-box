@@ -162,7 +162,8 @@ func (l *Link) repairAlong(last uint64, k int, share, reads float64, now time.Ti
 	p := sizing.Params{Overhead: l.around(), DataHdr: frame.RepairHdr, FragHdr: frame.RepairHdr, MaxWire: l.baseMaxWire, Win: l.p.Win, Policy: sizing.PadUp}
 	l.pmu.RUnlock()
 	padTo := 0
-	if plan, err := p.Plan(len(coded)); err == nil && len(plan) == 1 {
+	var chunkBuf [2]sizing.Chunk
+	if plan, err := p.PlanInto(chunkBuf[:0], len(coded)); err == nil && len(plan) == 1 {
 		padTo = plan[0].PadTo // clear of the lengths that the path loses
 	}
 	return [][]byte{l.seal(frame.BuildRepair(uint16(last), how, coded, padTo))}
@@ -218,15 +219,16 @@ func (l *Link) flushAlong(now time.Time, d *due) (out [][]byte) {
 }
 
 // routeAlong takes a packet or a repair, and returns what it brings.
-func (l *Link) routeAlong(f frame.Frame, now time.Time) (evs []Event) {
+func (l *Link) routeAlong(room []Event, f frame.Frame, now time.Time) []Event {
 	a := l.along
 	l.symbolsIn.Add(1)
 	a.heard = now
 	a.late.arrived()
+	evs := room[:0]
 	take := func(p []byte, found bool) {
-		e := l.routeInner(p)
-		l.count(e, found)
-		evs = append(evs, e...)
+		before := len(evs)
+		evs = l.routeInnerInto(evs, p)
+		l.count(evs[before:], found)
 	}
 	var more [][]byte
 	if f.Type == frame.TypeSource {

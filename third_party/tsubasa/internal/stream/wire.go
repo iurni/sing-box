@@ -263,8 +263,9 @@ const inlineFrames = 4
 
 // parsePacketInto splits a packet into its number, how far below that the
 // sender's watermark is, and its frames, which it appends to room: a packet
-// of no more frames than room has space for takes no allocation.
-func parsePacketInto(p []byte, room []frame) (pn, below uint64, frames []frame, err error) {
+// of no more frames than room has space for takes no allocation. When scratch
+// is non-nil, the first TALLY frame parses into it in place.
+func parsePacketInto(p []byte, room []frame, scratch *tally) (pn, below uint64, frames []frame, err error) {
 	r := &reader{b: p}
 	out := room[:0]
 	if len(p) > 0 && p[0] == 0 {
@@ -273,7 +274,7 @@ func parsePacketInto(p []byte, room []frame) (pn, below uint64, frames []frame, 
 		if r.err != nil || n > uint64(len(r.b)) {
 			return 0, 0, nil, errShort
 		}
-		if out, err = parseFrames(&reader{b: r.b[:n]}, out, true); err != nil {
+		if out, err = parseFrames(&reader{b: r.b[:n]}, out, true, scratch); err != nil {
 			return 0, 0, nil, err
 		}
 		if r.b = r.b[n:]; len(r.b) == 0 {
@@ -286,7 +287,7 @@ func parsePacketInto(p []byte, room []frame) (pn, below uint64, frames []frame, 
 		return 0, 0, nil, errShort
 	}
 	r.pn = pn
-	if out, err = parseFrames(r, out, false); err != nil {
+	if out, err = parseFrames(r, out, false, nil); err != nil {
 		return 0, 0, nil, err
 	}
 	return pn, below, out, nil
@@ -336,7 +337,7 @@ func isReport(typ byte) bool {
 
 // parseFrames reads frames to the end of r, onto out: reports and nothing
 // else in a packet's reports, and none of them in the rest.
-func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
+func parseFrames(r *reader, out []frame, reports bool, scratch *tally) ([]frame, error) {
 	for len(r.b) > 0 && r.err == nil {
 		f := frame{typ: r.byte()}
 		if isReport(f.typ) != reports {
@@ -374,9 +375,10 @@ func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
 			}
 			f.data = from[:len(from)-len(r.b)]
 		case fTally:
-			if f.tally = readTally(r); f.tally == nil {
+			if f.tally = readTallyInto(r, scratch); f.tally == nil {
 				return nil, errShort
 			}
+			scratch = nil // a second TALLY in the same packet must not alias the first
 		case fAckFreq:
 			f.id = r.uv()
 			f.max = r.uv()
