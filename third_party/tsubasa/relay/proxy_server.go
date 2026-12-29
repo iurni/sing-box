@@ -9,8 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-
-	"github.com/sagernet/sing-box/third_party/tsubasa/link"
 )
 
 // PacketWire is the datagram socket interface a Server reads and writes.
@@ -132,24 +130,6 @@ func (c *Client) HandleInterfaceUpdate(ctx context.Context) {
 	c.install(d)
 }
 
-func (c *Client) fitMTU(l *link.Link, tun wireConn) {
-	s := c.cfg()
-	_, mtu, err := s.wayOut(c.currentServer())
-	if err != nil || mtu <= 0 {
-		return
-	}
-	c.mu.Lock()
-	if c.mtu > 0 && mtu >= c.mtu {
-		c.mu.Unlock()
-		return
-	}
-	c.mtu = mtu
-	six := c.shorter
-	c.mu.Unlock()
-	l.Fits(s.on(false).longest(mtu, six))
-	c.size(l, tun, false)
-}
-
 type upstreamHolder interface {
 	Upstream() any
 }
@@ -234,12 +214,12 @@ func newBatchSock(conn net.Conn, udp *net.UDPConn, canDirectRead, canDirectWrite
 
 func (s *batchSock) Read(p []byte) (n int, err error) {
 	if s.canDirectRead {
-		for n, err = s.udp.Read(p); errors.Is(err, errTooLong); {
+		for n, err = s.udp.Read(p); err != nil && errors.Is(err, errTooLong); {
 			n, err = s.udp.Read(p)
 		}
 		return n, err
 	}
-	for n, err = s.Conn.Read(p); errors.Is(err, errTooLong); {
+	for n, err = s.Conn.Read(p); err != nil && errors.Is(err, errTooLong); {
 		n, err = s.Conn.Read(p)
 	}
 	return n, err
@@ -248,14 +228,14 @@ func (s *batchSock) Read(p []byte) (n int, err error) {
 func (s *batchSock) Write(p []byte) (n int, err error) {
 	if s.canDirectWrite {
 		for range 4 {
-			if n, err = s.udp.Write(p); !errors.Is(err, errTooLong) {
+			if n, err = s.udp.Write(p); err == nil || !errors.Is(err, errTooLong) {
 				break
 			}
 		}
 		return n, err
 	}
 	for range 4 {
-		if n, err = s.Conn.Write(p); !errors.Is(err, errTooLong) {
+		if n, err = s.Conn.Write(p); err == nil || !errors.Is(err, errTooLong) {
 			break
 		}
 	}

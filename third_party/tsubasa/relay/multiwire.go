@@ -186,7 +186,7 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 			*bp = make([]byte, room)
 		}
 		n, err := pw.w.Read((*bp)[:cap(*bp)])
-		if long := errors.Is(err, errTooLong); long || n == cap(*bp) {
+		if long := err != nil && errors.Is(err, errTooLong); long || n == cap(*bp) {
 			if room = maxDatagram; long {
 				multiReadPool.Put(bp)
 				continue

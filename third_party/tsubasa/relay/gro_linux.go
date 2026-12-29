@@ -55,7 +55,7 @@ func coalesced(c wireConn) wireConn {
 func (g *groConn) Read(p []byte) (int, error) {
 	if len(g.left) == 0 {
 		n, oobn, _, _, err := g.udp.ReadMsgUDPAddrPort(g.buf, g.oob[:])
-		for errors.Is(err, errTooLong) {
+		for err != nil && errors.Is(err, errTooLong) {
 			n, oobn, _, _, err = g.udp.ReadMsgUDPAddrPort(g.buf, g.oob[:])
 		}
 		if err != nil {

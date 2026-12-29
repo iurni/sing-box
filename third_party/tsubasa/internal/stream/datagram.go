@@ -53,25 +53,53 @@ func (s *Stream) MaxDatagram() int { return s.c.MaxDatagram() }
 // It returns at once; a datagram that cannot go soon enough is dropped.
 func (s *Stream) SendDatagram(p []byte) error {
 	c := s.c
+	s.mu.Lock()
+	err := s.err
+	gone := s.resetSent || s.resetRecv || s.writeClosed
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if gone {
+		return net.ErrClosed
+	}
 	if c.cfg.Datagram != nil {
-		s.mu.Lock()
-		err := s.err
-		gone := s.resetSent || s.resetRecv || s.writeClosed
-		s.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		if gone {
-			return net.ErrClosed
-		}
 		if c.cfg.Datagram(s.id, p) {
 			c.mu.Lock()
 			c.dgSent++
 			c.mu.Unlock()
 			return nil
 		}
+	} else if c.cfg.Datagrams != nil {
+		var one [1][]byte
+		one[0] = p
+		if c.cfg.Datagrams(s.id, one[:]) {
+			c.mu.Lock()
+			c.dgSent++
+			c.mu.Unlock()
+			return nil
+		}
 	}
-	return s.SendDatagrams([][]byte{p})
+	most := c.MaxDatagram()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	if len(p) > most {
+		c.mu.Unlock()
+		return ErrDatagramTooLarge
+	}
+	if len(c.dgOut) >= maxDatagramsOut {
+		c.dgOut[0] = outDatagram{}
+		c.dgOut = c.dgOut[1:]
+		c.dgDropped++
+	}
+	c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), time.Now()})
+	c.dgWait.Store(true)
+	c.mu.Unlock()
+	c.signal()
+	return nil
 }
 
 // SendDatagrams is SendDatagram of several. Of those too long for a packet it says so, and

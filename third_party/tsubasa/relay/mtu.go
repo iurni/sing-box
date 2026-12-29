@@ -88,7 +88,7 @@ type sock struct {
 }
 
 func (s sock) Read(p []byte) (n int, err error) {
-	for n, err = s.UDPConn.Read(p); errors.Is(err, errTooLong); {
+	for n, err = s.UDPConn.Read(p); err != nil && errors.Is(err, errTooLong); {
 		n, err = s.UDPConn.Read(p)
 	}
 	return n, err
@@ -96,7 +96,7 @@ func (s sock) Read(p []byte) (n int, err error) {
 
 func (s sock) Write(p []byte) (n int, err error) {
 	for range 4 { // those before it were, or this one is
-		if n, err = s.UDPConn.Write(p); !errors.Is(err, errTooLong) {
+		if n, err = s.UDPConn.Write(p); err == nil || !errors.Is(err, errTooLong) {
 			break
 		}
 	}

@@ -165,3 +165,45 @@ func TestDatagramQueueCompaction(t *testing.T) {
 	}
 	s.mu.Unlock()
 }
+
+func TestSendDatagramFallbackNoDoubleCall(t *testing.T) {
+	var singleCalls, batchCalls int
+	c := New(Config{
+		Client: true,
+		Send:   func(uint8, []byte, bool) error { return nil },
+		Datagram: func(uint64, []byte) bool {
+			singleCalls++
+			return false
+		},
+		Datagrams: func(uint64, [][]byte) bool {
+			batchCalls++
+			return false
+		},
+	})
+	defer c.Drop()
+
+	s, err := c.Open("udp:127.0.0.1:53")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	if err := s.SendDatagram([]byte("hello")); err != nil {
+		t.Fatalf("SendDatagram: %v", err)
+	}
+	if singleCalls != 1 {
+		t.Fatalf("Datagram callback called %d times, want 1", singleCalls)
+	}
+	if batchCalls != 0 {
+		t.Fatalf("Datagrams callback called %d times on SendDatagram fallback, want 0", batchCalls)
+	}
+
+	// Oversized datagram must return ErrDatagramTooLarge directly.
+	oversized := make([]byte, s.MaxDatagram()+1)
+	if err := s.SendDatagram(oversized); !errors.Is(err, ErrDatagramTooLarge) {
+		t.Fatalf("oversized SendDatagram err = %v, want ErrDatagramTooLarge", err)
+	}
+	if singleCalls != 2 || batchCalls != 0 {
+		t.Fatalf("after oversized: singleCalls=%d batchCalls=%d, want 2, 0", singleCalls, batchCalls)
+	}
+}

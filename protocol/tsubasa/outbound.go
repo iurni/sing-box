@@ -583,8 +583,6 @@ func (o *Outbound) runStart(st *clientStart, startCtx context.Context) {
 	dialWire := o.newDialWire(sessionCtx)
 
 	cfg := o.baseCfg
-	cfg.Also = also
-	cfg.DialWire = dialWire
 	app := newNopPacketIO()
 
 	var client *relay.Client
@@ -594,6 +592,8 @@ func (o *Outbound) runStart(st *clientStart, startCtx context.Context) {
 		hopCfg.DialWire = dialWire
 		client = relay.NewCarriedClientVia(app, viaServers, hopCfg, cfg, o.keepalive)
 	} else {
+		cfg.Also = also
+		cfg.DialWire = dialWire
 		client = relay.NewPacketClient(app, servers, cfg, o.keepalive)
 	}
 
