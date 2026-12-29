@@ -33,6 +33,7 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	singService "github.com/sagernet/sing/service"
 )
 
 func testBoxContext() context.Context {
@@ -270,13 +271,13 @@ func TestTsubasaOptionValidation(t *testing.T) {
 			want: "max_rate",
 		},
 		{
-			name: "look without look_name",
+			name: "look_name without look",
 			opts: option.TsubasaOutboundOptions{
 				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 15300},
 				Password:      "secret",
-				Look:          "quic",
+				LookName:      "www.example.com",
 			},
-			want: "look_name",
+			want: "look",
 		},
 		{
 			name: "negative stream_send_buffer",
@@ -293,6 +294,50 @@ func TestTsubasaOptionValidation(t *testing.T) {
 			_, err := tsubasa.NewOutbound(ctx, nil, logger, "out", tc.opts)
 			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
 				t.Fatalf("NewOutbound() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	// Positive outbound validation cases.
+	okOutCases := []struct {
+		name string
+		opts option.TsubasaOutboundOptions
+	}{
+		{
+			name: "quic look without look_name",
+			opts: option.TsubasaOutboundOptions{
+				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 15300},
+				Password:      "secret",
+				Look:          "quic",
+			},
+		},
+		{
+			name: "via.servers without top-level server and without via.look_name",
+			opts: option.TsubasaOutboundOptions{
+				Password: "secret",
+				Via: &option.TsubasaViaOptions{
+					Password: "hop-secret",
+					Servers:  []string{"127.0.0.1:15301"},
+					Look:     "quic",
+				},
+			},
+		},
+		{
+			name: "via.servers IP skips DNS router requirement for unused top-level domain",
+			opts: option.TsubasaOutboundOptions{
+				ServerOptions: option.ServerOptions{Server: "unused-top-level.example.invalid", ServerPort: 15300},
+				Password:      "secret",
+				Via: &option.TsubasaViaOptions{
+					Password: "hop-secret",
+					Servers:  []string{"127.0.0.1:15301"},
+				},
+			},
+		},
+	}
+	for _, tc := range okOutCases {
+		t.Run("outbound_ok/"+tc.name, func(t *testing.T) {
+			if _, err := tsubasa.NewOutbound(ctx, nil, logger, "out-ok", tc.opts); err != nil {
+				t.Fatalf("NewOutbound() unexpected err = %v", err)
 			}
 		})
 	}
@@ -1603,6 +1648,79 @@ func TestTsubasaConcurrentFragmentedUDPWritesRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type countingDNSRouter struct {
+	adapter.DNSRouter
+	mu      sync.Mutex
+	queries []string
+}
+
+func (r *countingDNSRouter) Lookup(_ context.Context, domain string, _ adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	r.mu.Lock()
+	r.queries = append(r.queries, domain)
+	r.mu.Unlock()
+	if domain == "via.example.test" {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	return nil, context.DeadlineExceeded
+}
+
+type stubDNSTransportManager struct {
+	adapter.DNSTransportManager
+}
+
+func (stubDNSTransportManager) Transport(tag string) (adapter.DNSTransport, bool) {
+	return nil, tag == "stub"
+}
+
+func TestTsubasaViaServersSkipsTopLevelDNS(t *testing.T) {
+	dnsStub := &countingDNSRouter{}
+	ctx := singService.ContextWith[adapter.DNSRouter](testBoxContext(), dnsStub)
+	ctx = singService.ContextWith[adapter.DNSTransportManager](ctx, stubDNSTransportManager{})
+	logger := log.NewNOPFactory().NewLogger("tsubasa-via-dns")
+
+	outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "via-dns", option.TsubasaOutboundOptions{
+		DialerOptions: option.DialerOptions{
+			AbstractDialerOptions: option.AbstractDialerOptions{
+				DomainResolver: &option.DomainResolveOptions{Server: "stub"},
+				ConnectTimeout: badoption.Duration(200 * time.Millisecond),
+			},
+		},
+		ServerOptions: option.ServerOptions{
+			Server:     "unused-top.example.test",
+			ServerPort: 15300,
+		},
+		Password: "secret",
+		Via: &option.TsubasaViaOptions{
+			Password: "hop-secret",
+			Servers:  []string{"via.example.test:1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := outRaw.(*tsubasa.Outbound)
+	scope := adapter.NewScope(ctx, logger)
+	if err := out.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer scope.Close()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, _ = out.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 80))
+
+	// Wait for runStart to complete cancellation cleanly.
+	_ = scope.Close()
+
+	dnsStub.mu.Lock()
+	queries := append([]string(nil), dnsStub.queries...)
+	dnsStub.mu.Unlock()
+
+	if len(queries) != 1 || queries[0] != "via.example.test" {
+		t.Fatalf("DNS queries = %v, want [via.example.test]", queries)
+	}
 }
 
 func itoa(n int) string {

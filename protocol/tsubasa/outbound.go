@@ -97,9 +97,17 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaOutboundOptions) (adapter.Outbound, error) {
-	endpoints, err := parseServerEndpoints(options.Server, options.ServerPort, options.Servers)
-	if err != nil {
-		return nil, err
+	hasVia := options.Via != nil
+	hasViaServers := hasVia && len(options.Via.Servers) > 0
+	hasTopEndpoints := strings.TrimSpace(options.Server) != "" || options.ServerPort != 0 || len(options.Servers) > 0
+
+	var endpoints []M.Socksaddr
+	var err error
+	if hasTopEndpoints || !hasViaServers {
+		endpoints, err = parseServerEndpoints(options.Server, options.ServerPort, options.Servers)
+		if err != nil {
+			return nil, err
+		}
 	}
 	psk, err := derivePSK(options.Password)
 	if err != nil {
@@ -111,8 +119,8 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	}
 
 	var viaEndpoints []M.Socksaddr
-	if options.Via != nil {
-		if len(options.Via.Servers) > 0 {
+	if hasVia {
+		if hasViaServers {
 			viaEndpoints, err = parseServerEndpoints("", 0, options.Via.Servers)
 			if err != nil {
 				return nil, E.Cause(err, "invalid via.servers")
@@ -123,18 +131,14 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	}
 
 	remoteIsDomain := false
-	for _, ep := range endpoints {
+	activeEndpoints := endpoints
+	if hasVia {
+		activeEndpoints = viaEndpoints
+	}
+	for _, ep := range activeEndpoints {
 		if ep.IsDomain() {
 			remoteIsDomain = true
 			break
-		}
-	}
-	if !remoteIsDomain {
-		for _, ep := range viaEndpoints {
-			if ep.IsDomain() {
-				remoteIsDomain = true
-				break
-			}
 		}
 	}
 	if !remoteIsDomain {
@@ -215,12 +219,8 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	if err := baseCfg.Validate(); err != nil {
 		return nil, E.Cause(err, "invalid tsubasa outbound config")
 	}
-	if baseCfg.Look != "" && baseCfg.LookName == "" {
-		return nil, E.New("tsubasa look_name is required when look is set")
-	}
 
 	var hopCfg relay.Config
-	hasVia := options.Via != nil
 	if hasVia {
 		hopPSK, err := derivePSK(options.Via.Password)
 		if err != nil {
@@ -256,9 +256,6 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		}
 		if err := hopCfg.Validate(); err != nil {
 			return nil, E.Cause(err, "invalid tsubasa via config")
-		}
-		if hopCfg.Look != "" && hopCfg.LookName == "" {
-			return nil, E.New("tsubasa via.look_name is required when via.look is set")
 		}
 	}
 
@@ -565,14 +562,16 @@ func (o *Outbound) runStart(st *clientStart, startCtx context.Context) {
 	defer st.cancel()
 
 	resolveCtx, cancelResolve := context.WithTimeout(startCtx, o.connectTimeout)
-	servers, err := o.resolveEndpoints(resolveCtx, o.endpoints)
+	var servers, viaServers []*net.UDPAddr
+	var err error
+	if o.hasVia {
+		viaServers, err = o.resolveEndpoints(resolveCtx, o.viaEndpoints)
+	} else {
+		servers, err = o.resolveEndpoints(resolveCtx, o.endpoints)
+	}
 	var also []netip.AddrPort
 	if err == nil && len(o.alsoTargets) > 0 {
 		also, err = o.resolveAlso(resolveCtx, o.alsoTargets)
-	}
-	var viaServers []*net.UDPAddr
-	if err == nil && o.hasVia {
-		viaServers, err = o.resolveEndpoints(resolveCtx, o.viaEndpoints)
 	}
 	cancelResolve()
 	if err != nil {
@@ -663,9 +662,11 @@ func (o *Outbound) runStart(st *clientStart, startCtx context.Context) {
 	st.finished = true
 	o.mu.Unlock()
 
-	target := servers[0]
+	var target *net.UDPAddr
 	if o.hasVia && len(viaServers) > 0 {
 		target = viaServers[0]
+	} else if len(servers) > 0 {
+		target = servers[0]
 	}
 	o.logger.Info("tsubasa client connected to ", target)
 	close(st.done)

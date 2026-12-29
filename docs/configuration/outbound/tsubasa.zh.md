@@ -71,9 +71,9 @@ icon: material/new-box
 
 #### server / server_port / servers
 
-==必填至少一组==
+==未设置 `via.servers` 时必填至少一组==
 
-服务器地址与端口；可通过 `servers` 追加备用节点（格式 `host:port`）。域名均通过 sing-box 的 DNS（`domain_resolver` 或默认解析器）解析。
+服务器地址与端口；可通过 `servers` 追加备用节点（格式 `host:port`）。域名均通过 sing-box 的 DNS（`domain_resolver` 或默认解析器）解析。设置 `via.servers` 时可省略顶层 `server` / `server_port` / `servers`。
 
 #### password
 
@@ -98,7 +98,7 @@ icon: material/new-box
 
 #### look / look_name / two_keys
 
-浏览器握手伪装：`look` 可选 `quic`（UDP 下伪装为 HTTP/3 握手与短包头）或 `tls`（仅 `faketcp`）；`look_name` 指定伪装 SNI（启用 `look` 时**必填**）；`two_keys` 表示服务端支持新版浏览器双密钥 Hello。与 `obfs` 互斥。
+浏览器握手伪装：`look` 可选 `quic`（UDP 下伪装为 HTTP/3 握手与短包头）或 `tls`（仅 `faketcp`）；`look_name` 指定伪装 SNI（可选；留空时 tsubasa 会自动从内置站点池选择并在遭遇 SNI 阻断时自动轮换）；`two_keys` 表示服务端支持新版浏览器双密钥 Hello。与 `obfs` 互斥。
 
 #### also
 
@@ -109,9 +109,9 @@ icon: material/new-box
 通过 `tsubasa-middle` 中继链转发端到端会话；若只需经普通代理出站前置，也可直接使用 sing-box 标准 `detour` 字段（`transport: "udp"`）。
 
 - `password`：中继节点预共享密码（必填）。
-- `servers`：中继服务器列表（`host:port`）；留空时沿用主 `server`/`servers`。
+- `servers`：中继服务器列表（`host:port`）；留空时沿用主 `server`/`servers`。设置 `via.servers` 时可省略顶层 `server`/`server_port`/`servers`，且不会对顶层地址发起 DNS 解析。
 - `transport`：中继底层传输（`udp` / `faketcp` / `auto`）；使用 `detour` 时也必须为 `udp`。
-- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`：中继段混淆与伪装参数（启用 `via.look` 时 `via.look_name` **必填**，且与 `via.obfs` 互斥）。
+- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`：中继段混淆与伪装参数（启用 `via.look` 时 `via.look_name` 可选，且与 `via.obfs` 互斥）。
 
 #### paths
 
@@ -148,8 +148,8 @@ icon: material/new-box
 
 #### 服务端兼容性
 
-本出站使用 `tsubasa` 流式模式（TCP `OpenStream` + UDP `OpenUDP`），支持对接本仓库的 `tsubasa` 入站，或官方 `tsubasa-tun -mode server -streams`。
+本出站使用 `tsubasa` 流式模式（TCP `OpenStream` + UDP `OpenUDP`），支持对接本仓库的 `tsubasa` 入站，或上游 `tsubasa-tun -mode server -streams`（两端 `-fec` 参数需保持匹配）。
 
 ## Source attribution
 
-Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.05`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.
+Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.70`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.

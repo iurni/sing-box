@@ -71,9 +71,9 @@ icon: material/new-box
 
 #### server / server_port / servers
 
-==At least one endpoint required==
+==At least one endpoint required unless `via.servers` is set==
 
-Primary server host and port; additional failover servers can be listed in `servers` (`host:port`). Domain names are resolved via sing-box's DNS router (`domain_resolver` or default resolver).
+Primary server host and port; additional failover servers can be listed in `servers` (`host:port`). Domain names are resolved via sing-box's DNS router (`domain_resolver` or default resolver). May be omitted when `via.servers` is specified.
 
 #### password
 
@@ -98,7 +98,7 @@ Enable PSK wire obfuscation (`obfs: true`). `obfs_prefix` accepts `none` or `tls
 
 #### look / look_name / two_keys
 
-Browser handshake disguise: `look` accepts `quic` (HTTP/3 handshake and short headers over UDP) or `tls` (`faketcp` only); `look_name` sets the spoofed SNI (**required** when `look` is set); `two_keys` enables dual-key browser ClientHello. Mutually exclusive with `obfs`.
+Browser handshake disguise: `look` accepts `quic` (HTTP/3 handshake and short headers over UDP) or `tls` (`faketcp` only); `look_name` sets the spoofed SNI (optional — when omitted, tsubasa automatically selects from its built-in site pool and rotates away from blocked SNIs); `two_keys` enables dual-key browser ClientHello. Mutually exclusive with `obfs`.
 
 #### also
 
@@ -109,9 +109,9 @@ Additional path addresses (`IP`, `[IPv6]`, bare domain name, or `host:port`) use
 Forward the end-to-end session through a `tsubasa-middle` relay chain. To chain over an ordinary sing-box proxy outbound instead, use the standard `detour` field (`transport: "udp"`).
 
 - `password`: Relay hop pre-shared password (required).
-- `servers`: Relay server endpoints (`host:port`); falls back to main `server`/`servers` if empty.
+- `servers`: Relay server endpoints (`host:port`); falls back to main `server`/`servers` if empty. When `via.servers` is set, top-level `server`/`server_port`/`servers` may be omitted and are not resolved.
 - `transport`: Relay underlying transport (`udp` / `faketcp` / `auto`); must be `udp` when `detour` is used.
-- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`: Relay hop obfuscation/disguise options (`via.look_name` is **required** when `via.look` is set, and `via.look` is mutually exclusive with `via.obfs`).
+- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`: Relay hop obfuscation/disguise options (`via.look_name` is optional when `via.look` is set, and `via.look` is mutually exclusive with `via.obfs`).
 
 #### paths
 
@@ -148,8 +148,8 @@ Packet reordering buffer settings: `reorder` defaults to `true`, `reorder_hold` 
 
 #### Server compatibility
 
-This outbound uses `tsubasa` stream mode (TCP `OpenStream` + UDP `OpenUDP`) and interoperates with this repository's `tsubasa` inbound or the official `tsubasa-tun -mode server -streams`.
+This outbound uses `tsubasa` stream mode (TCP `OpenStream` + UDP `OpenUDP`) and interoperates with this repository's `tsubasa` inbound or upstream `tsubasa-tun -mode server -streams` (use matching `-fec` settings on both sides).
 
 ## Source attribution
 
-Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.05`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.
+Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.70`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.
