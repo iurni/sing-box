@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Use Go for pipeline helpers
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -72,7 +72,7 @@ jobs:
       - name: Upload the candidate and its source identity
         id: upload
         if: steps.decision.outputs.changed == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: baidu-candidate-${{ github.run_id }}
           path: ${{ runner.temp }}/baidu-candidate/*
@@ -95,12 +95,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Use Go for candidate import
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: Download this run's prepared source
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
           merge-multiple: true
@@ -110,7 +110,7 @@ jobs:
           EXPECTED_HEAD: ${{ needs.prepare.outputs.source_sha }}
         run: go -C tools run ./cmd/baiductl pipeline import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
       - name: Set up the merged core's Go toolchain
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -122,7 +122,7 @@ jobs:
         run: go -C tools run ./cmd/baiductl build
       - name: Upload validated core packages
         id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: baidu-core-${{ github.run_id }}
           path: dist/baidu-packages/*
@@ -146,11 +146,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Use Go for candidate import and requirements
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
           merge-multiple: true
@@ -162,15 +162,15 @@ jobs:
       - name: Read the pinned official client's Android requirements
         id: android-sdk
         run: go -C tools run ./cmd/baiductl android requirements
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.android-sdk.outputs.go_version }}
           cache: true
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           # The deprecated SDK 'tools' package is no longer published. Install
           # only platform-tools here; the pinned client determines the rest below.
@@ -204,7 +204,7 @@ jobs:
         run: rm -f dist/baidu-android-work/client/app/release.keystore
       - name: Upload only the checked APK and provenance
         id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: baidu-android-${{ github.run_id }}
           path: dist/baidu-android-packages/*
@@ -226,11 +226,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Use Go for candidate import and client preparation
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
           merge-multiple: true
@@ -248,13 +248,13 @@ jobs:
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
         run: go -C tools run ./cmd/baiductl windows prepare --version "$env:APP_VERSION"
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.desktop.outputs.go_version }}
           cache: true
       - name: Run Windows process searcher and winsock unit tests
         run: go test -v -count=1 ./common/process ./common/winsock
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.desktop.outputs.node_version }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -283,7 +283,7 @@ jobs:
         run: ./tools/baidu-windows-install-smoke.ps1 -InstallerPath "dist/baidu-windows-packages/SFW-$env:APP_VERSION-x64.exe"
       - name: Upload only the checked installer and provenance
         id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: baidu-windows-${{ github.run_id }}
           path: dist/baidu-windows-packages/*
@@ -326,11 +326,11 @@ jobs:
           # Only this trusted job gets Git credentials for the final normal push.
           persist-credentials: true
       - name: Use Go for pipeline helpers
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
           merge-multiple: true
@@ -339,17 +339,17 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ needs.prepare.outputs.source_sha }}
         run: go -C tools run ./cmd/baiductl pipeline import --directory "$RUNNER_TEMP/baidu-candidate" --expected-head "$EXPECTED_HEAD" --expected-run-id "$GITHUB_RUN_ID"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.core.outputs.artifact_id }}
           merge-multiple: true
           path: dist/baidu-receipts/core
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.android.outputs.artifact_id }}
           merge-multiple: true
           path: dist/baidu-receipts/android
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.windows.outputs.artifact_id }}
           merge-multiple: true
@@ -367,7 +367,7 @@ jobs:
             --directory dist/baidu-release
           (cd dist/baidu-release && sha256sum -c SHA256SUMS)
       - name: Retain the complete verified app release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: baidu-signed-apps-${{ github.run_id }}
           path: dist/baidu-release/*

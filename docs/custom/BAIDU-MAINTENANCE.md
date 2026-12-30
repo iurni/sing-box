@@ -28,7 +28,7 @@ Windows、Android 的客户端源码固定为候选稳定提交中的 `clients/d
 7. 同步任务普通推送经过验证的同一提交。远端若在构建期间前进，停止推送。不强推，不重置远端，不忽略失败。
 8. 创建独立 `vX.Y.Z-baidu.<运行编号>` Release，目标是已验证提交，保留官方标签。公开附件仅包含两个客户端和三份核心，文件名使用同一运行编号；Android 版本码记录在 Release 说明的隐藏注释中。
 
-任一核心/App 的补丁、测试、编译、签名或验收失败，都不更新维护分支和 Release。旧 schema 1 核心验证记录不能单独批准同步。GitHub 的 `GITHUB_TOKEN` 推送不会再触发普通 push 工作流，所以同步任务自己完成三个构建与发布。原有上游工作流文件保留；本 fork 的 Docker/Linux/Stale 工作流在 Actions 设置中单独禁用，避免运行无关发布任务。
+任一核心/App 的补丁、测试、编译、签名或验收失败，都不更新维护分支和 Release。旧 schema 1 核心验证记录不能单独批准同步。GitHub 的 `GITHUB_TOKEN` 推送不会再触发普通 push 工作流，所以同步任务自己完成三个构建与发布；此外，`GITHUB_TOKEN` 不能推送包含 `.github/workflows/` 改动的提交，未配置可选 Secret `BAIDU_SYNC_TOKEN` 时 `prepare` 会传入 `--reject-workflow-changes` 并提前报错等待人工合并，配置具备 `contents` 和 `workflows` 写权限的 `BAIDU_SYNC_TOKEN` 后 `publish` 才会自动推送工作流变更。原有上游工作流文件保留；本 fork 的 Docker/Linux/Stale 工作流在 Actions 设置中单独禁用，避免运行无关发布任务。
 
 通过全部检查并推送后若 Release 创建失败，分支已经更新；按下方手动恢复重新构建并发布。不会为了恢复附件而重新合并或强推。
 
@@ -58,6 +58,8 @@ Windows、Android 的客户端源码固定为候选稳定提交中的 `clients/d
 - `BAIDU_WINDOWS_PFX_PASSWORD`
 
 公开 Actions Variables `BAIDU_ANDROID_CERT_SHA256` 和 `BAIDU_WINDOWS_CERT_SHA256` 固定证书 SHA256 指纹。私钥仅在受信任默认分支的 App 构建 job 注入，runner 本地忽略文件用完清理，不进入附件。请保存持久材料的私人备份；随意更换 Android key 会使已有 APK 不能原地升级，更换 Windows key 也会改变 daemon 的签名信任关系。不要把 key/password 提交到仓库。
+
+另外可选配置 Secret `BAIDU_SYNC_TOKEN`（需 `contents` 和 `workflows` 写权限）。日常构建和手动发布不需要它；仅在希望无人值守自动同步也能直接推送上游对 `.github/workflows/` 的修改时配置。
 
 ## 本地检查
 
