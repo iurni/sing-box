@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Package vaes is AES-256 in counter mode and in GCM with the processor's wide
-// AES instructions, four blocks to each or two, where the standard library's
-// take one. They do a message no longer than a packet; a longer one, and
-// every one on a processor without them, is the standard library's.
+// AES instructions, four blocks to each or two, and on an x86 without them with
+// those of one, the cipher and the hash side by side, which the standard library
+// has one after the other. They do a message no longer than a packet; a longer one,
+// and every one on any other processor, is the standard library's.
 package vaes
 
 import (
@@ -130,12 +131,17 @@ func (g *GCM) run(seal bool, dst, src []byte, iv *[nonceSize]byte, data []byte, 
 		return
 	}
 	var last [32]byte
-	whole := n &^ 31
+	whole := n &^ (width/8 - 1)
 	copy(last[:], src[whole:])
-	if seal {
+	switch {
+	case width == 256 && seal:
 		seal256(g.t, to, from, whole, iv, &aad, len(data), tag, &last, n-whole)
-	} else {
+	case width == 256:
 		open256(g.t, to, from, whole, iv, &aad, len(data), tag, &last, n-whole)
+	case seal:
+		seal128(g.t, to, from, whole, iv, &aad, len(data), tag, &last, n-whole)
+	default:
+		open128(g.t, to, from, whole, iv, &aad, len(data), tag, &last, n-whole)
 	}
 	copy(dst[whole:n], last[:])
 }
@@ -190,9 +196,9 @@ func (c *CTR) First(nonce *[nonceSize]byte) (b [aes.BlockSize]byte) {
 	switch width {
 	case 512:
 		xor512(c.t, &b[0], &b[0], len(b), nonce)
-	case 256:
+	case 256, 128:
 		var last [32]byte
-		xor256(c.t, &b[0], &b[0], 0, nonce, &last)
+		c.xor(&b[0], &b[0], 0, nonce, &last)
 		copy(b[:], last[:])
 	default:
 		bp := blockPool.Get().(*[aes.BlockSize]byte)
@@ -224,13 +230,21 @@ func (c *CTR) XOR(dst, src []byte, nonce *[nonceSize]byte) {
 		xor512(c.t, &dst[0], &src[0], n, nonce)
 		return
 	}
-	whole := n &^ 31
+	whole := n &^ (width/8 - 1)
 	if whole == n {
-		xor256(c.t, &dst[0], &src[0], n, nonce, nil)
+		c.xor(&dst[0], &src[0], n, nonce, nil)
 		return
 	}
 	var last [32]byte
 	copy(last[:], src[whole:])
-	xor256(c.t, &dst[0], &src[0], whole, nonce, &last)
+	c.xor(&dst[0], &src[0], whole, nonce, &last)
 	copy(dst[whole:], last[:])
+}
+
+func (c *CTR) xor(dst, src *byte, n int, nonce *[nonceSize]byte, last *[32]byte) {
+	if width == 256 {
+		xor256(c.t, dst, src, n, nonce, last)
+	} else {
+		xor128(c.t, dst, src, n, nonce, last)
+	}
 }

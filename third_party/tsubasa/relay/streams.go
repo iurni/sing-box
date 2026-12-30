@@ -242,7 +242,7 @@ func (c Config) datagramOf(l *link.Link, token uint32, stream uint64, p []byte) 
 		return nil, true
 	}
 	wires, err := l.Encode(datagramPacket(token, stream, p))
-	return wires, err == nil
+	return wires, err != link.ErrNotReady // for whatever else it may be, the next one may go
 }
 
 func (s *Server) sendDatagram(ss *serverSession, token uint32, stream uint64, p []byte) bool {
@@ -269,7 +269,7 @@ func (s *Server) sendDatagram(ss *serverSession, token uint32, stream uint64, p 
 	wire, extra, err := ss.link.AppendData((*bp)[:wrapRoom], dgHdr, p)
 	if err != nil {
 		shapePool.Put(bp)
-		return false
+		return err != link.ErrNotReady
 	}
 	if wire != nil {
 		to := ss.leaving(wire[wrapRoom:], peer)
@@ -332,7 +332,7 @@ func (c *Client) sendDatagram(token uint32, stream uint64, p []byte) bool {
 	wire, extra, err := l.AppendData((*bp)[:wrapRoom], dgHdr, p)
 	if err != nil {
 		shapePool.Put(bp)
-		return false
+		return err != link.ErrNotReady
 	}
 	c.up.Add(uint64(len(p)))
 	c.inPackets.Add(uint64(len(p)))
@@ -465,7 +465,6 @@ func (s *Server) streamConfig(st *serverStreams, token uint32) rstream.Config {
 		StreamWindow: s.cfg.StreamWindow,
 		ConnWindow:   s.cfg.ConnWindow,
 		SendBuffer:   s.cfg.StreamSendBuffer,
-		SendTotal:    s.cfg.StreamSendTotal,
 		Room:         s.cfg.StreamRoom,
 		Logf:         s.cfg.logf,
 	}
@@ -865,7 +864,7 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
 // splice joins a flow's stream to its connection until they are over, or the server stands
 // still.
 func (s *Server) splice(f *flow) {
-	if !ferry.JoinUntil(counted{f.str, f}, f.conn, stands) {
+	if !ferry.JoinUntil(counted{f.str, f, s}, f.conn, stands) {
 		s.closeFlow(f)
 	}
 }
@@ -1101,7 +1100,6 @@ func (c *Client) streamConn() *clientStreams {
 		StreamWindow: c.cfg().StreamWindow,
 		ConnWindow:   c.cfg().ConnWindow,
 		SendBuffer:   c.cfg().StreamSendBuffer,
-		SendTotal:    c.cfg().StreamSendTotal,
 		Room:         c.cfg().StreamRoom,
 		Learned:      c.learned[server],
 		Carried:      &c.onStreams,
