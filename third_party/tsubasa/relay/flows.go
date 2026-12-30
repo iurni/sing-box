@@ -601,10 +601,17 @@ func (f *lookFlow) answeredBy(ctx context.Context) bool {
 		defer close(over)
 		_, _ = f.Read(make([]byte, usualDatagram)) // nothing of the session's has gone there, and none comes
 	}()
+	canceled := false
 	select {
 	case <-f.got:
 	case <-ctx.Done():
+		canceled = true
 	case <-over:
+	}
+	if canceled {
+		_ = f.Close()
+		<-over
+		return false
 	}
 	_ = f.SetReadDeadline(time.Now())
 	<-over

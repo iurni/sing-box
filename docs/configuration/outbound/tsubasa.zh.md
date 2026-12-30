@@ -14,14 +14,19 @@ icon: material/new-box
   "servers": [
     "backup.example.com:15300"
   ],
+  "server_ports": [
+    443,
+    8443
+  ],
   "password": "your-secret-password",
   "network": "tcp",
   "transport": "udp",
   "obfs": false,
   "obfs_prefix": "none",
   "look": "quic",
-  "look_name": "www.example.com",
+  "look_name": "www.example.com,cdn.example.com",
   "two_keys": false,
+  "no_renew": false,
   "also": [
     "[2001:db8::1]"
   ],
@@ -30,12 +35,17 @@ icon: material/new-box
     "servers": [
       "relay.example.com:15300"
     ],
+    "server_ports": [
+      443,
+      8443
+    ],
     "transport": "udp",
     "obfs": true,
     "obfs_prefix": "none",
     "look": "",
     "look_name": "",
-    "two_keys": false
+    "two_keys": false,
+    "no_renew": false
   },
   "paths": 2,
   "mtu": 1452,
@@ -75,6 +85,10 @@ icon: material/new-box
 
 服务器地址与端口；可通过 `servers` 追加备用节点（格式 `host:port`）。域名均通过 sing-box 的 DNS（`domain_resolver` 或默认解析器）解析。设置 `via.servers` 时可省略顶层 `server` / `server_port` / `servers`。
 
+#### server_ports
+
+可选的服务端 UDP 端口白名单（如 `[443, 8443]`）。设置后 UDP 流仅连接列表中的端口（`faketcp` 仍使用节点地址上的端口）；自动去重，禁止填 `0`。
+
 #### password
 
 ==必填==
@@ -96,9 +110,9 @@ icon: material/new-box
 
 启用 PSK 密钥混淆层（`obfs: true`）。`obfs_prefix` 可选 `none` 或 `tls`；与 `look` 互斥。
 
-#### look / look_name / two_keys
+#### look / look_name / two_keys / no_renew
 
-浏览器握手伪装：`look` 可选 `quic`（UDP 下伪装为 HTTP/3 握手与短包头）或 `tls`（仅 `faketcp`）；`look_name` 指定伪装 SNI（可选；留空时 tsubasa 会自动从内置站点池选择并在遭遇 SNI 阻断时自动轮换）；`two_keys` 表示服务端支持新版浏览器双密钥 Hello。与 `obfs` 互斥。
+浏览器握手伪装：`look` 可选 `quic`（UDP 下伪装为 HTTP/3 握手与短包头）或 `tls`（仅 `faketcp`）；`look_name` 指定伪装 SNI，支持逗号分隔多个域名（如 `"a.example.com,b.example.com"`；可选，留空时 tsubasa 会自动从内置站点池选择并在遭遇 SNI 阻断时自动轮换）；`two_keys` 表示服务端支持新版浏览器双密钥 Hello；`no_renew` 关闭流被中途截断时的自动续流（改为重建新会话）。`look` 与 `obfs` 互斥。
 
 #### also
 
@@ -110,8 +124,9 @@ icon: material/new-box
 
 - `password`：中继节点预共享密码（必填）。
 - `servers`：中继服务器列表（`host:port`）；留空时沿用主 `server`/`servers`。设置 `via.servers` 时可省略顶层 `server`/`server_port`/`servers`，且不会对顶层地址发起 DNS 解析。
+- `server_ports`：可选的中继跳 UDP 端口白名单（非空时覆盖顶层 `server_ports`）。
 - `transport`：中继底层传输（`udp` / `faketcp` / `auto`）；使用 `detour` 时也必须为 `udp`。
-- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`：中继段混淆与伪装参数（启用 `via.look` 时 `via.look_name` 可选，且与 `via.obfs` 互斥）。
+- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys` / `no_renew`：中继段混淆与伪装参数（启用 `via.look` 时 `via.look_name` 可选且支持逗号分隔多域名，`via.look` 与 `via.obfs` 互斥）。
 
 #### paths
 
@@ -133,7 +148,7 @@ icon: material/new-box
 
 #### stream_window / conn_window / stream_send_buffer
 
-可选流控窗口与发送缓冲区字节上限（`0` 使用默认值；Android / iOS 移动端默认自动收紧为 `conn_window=4 MiB`、`stream_window=2 MiB`、`stream_send_buffer=2 MiB` 以避免 VPN 内存超限）。
+可选流控窗口与发送缓冲区字节上限（`0` 使用默认值；Android / iOS 移动端默认自动收紧为 `conn_window=4 MiB`、`stream_window=2 MiB`、`stream_send_buffer=2 MiB` 以避免 VPN 内存超限）。在受限内存的移动端环境（`memory.Short()` / Go 内存上限 < 128 MiB）下，还会自动启用 `StreamRoom` 防 OOM 反压与空洞闭合零拷贝移交。
 
 #### reorder / reorder_hold / reorder_depth
 
@@ -152,4 +167,4 @@ icon: material/new-box
 
 ## Source attribution
 
-Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.70`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.
+Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.91`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.

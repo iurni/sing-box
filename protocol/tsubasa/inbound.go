@@ -15,6 +15,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/third_party/tsubasa/memory"
 	"github.com/sagernet/sing-box/third_party/tsubasa/relay"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -165,6 +166,9 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 
 	cfg := h.cfg
+	if cfg.StreamRoom == nil && memory.Short() {
+		cfg.StreamRoom = memory.Room
+	}
 	cfg.OnTCPStream = h.handleTCPStream
 	cfg.OnUDPStream = h.handleUDPStream
 

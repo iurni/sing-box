@@ -220,6 +220,13 @@ func (c *CTR) XOR(dst, src []byte, nonce *[nonceSize]byte) {
 	}
 	dst = dst[:n]
 	if c.t == nil || n > most {
+		if n <= aes.BlockSize {
+			ks := c.First(nonce)
+			for i := range n {
+				dst[i] = src[i] ^ ks[i]
+			}
+			return
+		}
 		var iv [aes.BlockSize]byte
 		copy(iv[:], nonce[:])
 		cipher.NewCTR(c.block, iv[:]).XORKeyStream(dst, src)

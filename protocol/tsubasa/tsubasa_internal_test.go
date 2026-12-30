@@ -851,3 +851,153 @@ func TestStreamConnExtendedBuffers(t *testing.T) {
 	}
 }
 
+func TestServerPortsAndNoRenewOptions(t *testing.T) {
+	logger := log.NewNOPFactory().NewLogger("tsubasa-opts")
+
+	// Reject port 0 at top level.
+	if _, err := NewOutbound(context.Background(), nil, logger, "bad-port", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+		ServerPorts:   badoption.Listable[uint16]{443, 0},
+		Password:      "secret",
+	}); err == nil {
+		t.Fatal("expected error for server_ports containing 0")
+	}
+
+	// Reject port 0 in via.server_ports.
+	if _, err := NewOutbound(context.Background(), nil, logger, "bad-via-port", option.TsubasaOutboundOptions{
+		Password: "secret",
+		Via: &option.TsubasaViaOptions{
+			Password:    "hop-secret",
+			Servers:     badoption.Listable[string]{"127.0.0.1:443"},
+			ServerPorts: badoption.Listable[uint16]{0},
+		},
+	}); err == nil {
+		t.Fatal("expected error for via.server_ports containing 0")
+	}
+
+	// Deduplication, via overrides, no_renew, and comma-separated look_name.
+	raw, err := NewOutbound(context.Background(), nil, logger, "opts-ok", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+		ServerPorts:   badoption.Listable[uint16]{8443, 443, 8443},
+		Password:      "secret",
+		Look:          "quic",
+		LookName:      "a.example.com,b.example.com",
+		NoRenew:       true,
+		Via: &option.TsubasaViaOptions{
+			Password:    "hop-secret",
+			Servers:     badoption.Listable[string]{"127.0.0.1:8443"},
+			ServerPorts: badoption.Listable[uint16]{443, 9443, 443},
+			Look:        "quic",
+			LookName:    "c.example.com,d.example.com",
+			NoRenew:     true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := raw.(*Outbound)
+	wantBasePorts := []uint16{8443, 443}
+	if len(out.baseCfg.Ports) != len(wantBasePorts) || out.baseCfg.Ports[0] != wantBasePorts[0] || out.baseCfg.Ports[1] != wantBasePorts[1] {
+		t.Fatalf("baseCfg.Ports = %v, want %v", out.baseCfg.Ports, wantBasePorts)
+	}
+	if !out.baseCfg.NoRenew {
+		t.Fatal("baseCfg.NoRenew = false, want true")
+	}
+	if out.baseCfg.LookName != "a.example.com,b.example.com" {
+		t.Fatalf("baseCfg.LookName = %q", out.baseCfg.LookName)
+	}
+	wantHopPorts := []uint16{443, 9443}
+	if len(out.hopCfg.Ports) != len(wantHopPorts) || out.hopCfg.Ports[0] != wantHopPorts[0] || out.hopCfg.Ports[1] != wantHopPorts[1] {
+		t.Fatalf("hopCfg.Ports = %v, want %v", out.hopCfg.Ports, wantHopPorts)
+	}
+	if !out.hopCfg.NoRenew {
+		t.Fatal("hopCfg.NoRenew = false, want true")
+	}
+	if out.hopCfg.LookName != "c.example.com,d.example.com" {
+		t.Fatalf("hopCfg.LookName = %q", out.hopCfg.LookName)
+	}
+
+	// via inherits baseCfg.Ports and baseCfg.NoRenew when omitted.
+	rawInherit, err := NewOutbound(context.Background(), nil, logger, "opts-inherit", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+		ServerPorts:   badoption.Listable[uint16]{443, 8443},
+		Password:      "secret",
+		NoRenew:       true,
+		Via: &option.TsubasaViaOptions{
+			Password: "hop-secret",
+			Servers:  badoption.Listable[string]{"127.0.0.1:8443"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound inherit: %v", err)
+	}
+	outInherit := rawInherit.(*Outbound)
+	if len(outInherit.hopCfg.Ports) != 2 || outInherit.hopCfg.Ports[0] != 443 || outInherit.hopCfg.Ports[1] != 8443 {
+		t.Fatalf("inherited hopCfg.Ports = %v, want [443 8443]", outInherit.hopCfg.Ports)
+	}
+	if !outInherit.hopCfg.NoRenew {
+		t.Fatal("inherited hopCfg.NoRenew = false, want true")
+	}
+}
+
+func TestOutboundPacketConnDeadlineTimerReuse(t *testing.T) {
+	pc := newOutboundPacketConn(nil, 0, nil)
+	defer pc.Close()
+
+	// Verify deadline fires accurately.
+	if err := pc.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := pc.nextDatagram(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("nextDatagram() err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Warm up pool and verify repeated deadline-armed reads allocate 0 timers/objects.
+	if err := pc.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	pkt := receivedDatagram{payload: []byte("ok"), source: M.ParseSocksaddr("1.1.1.1:53")}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case pc.recvCh <- pkt:
+			}
+		}
+	}()
+	for range 10 {
+		if _, err := pc.nextDatagram(); err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("warmup nextDatagram: %v", err)
+		}
+	}
+	// Run directly on the pooled timer branch (empty recvCh before timer wait).
+	close(stop)
+	<-done
+	for len(pc.recvCh) > 0 {
+		<-pc.recvCh
+	}
+	releaseUDPDeadlineTimer(acquireUDPDeadlineTimer(time.Second))
+	allocs := testing.AllocsPerRun(50, func() {
+		tm := acquireUDPDeadlineTimer(time.Second)
+		releaseUDPDeadlineTimer(tm)
+	})
+	if allocs != 0 {
+		t.Fatalf("deadline timer pool allocs = %v, want 0", allocs)
+	}
+
+	// Ensure a packet arriving while blocked returns cleanly with pooled timer.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		pc.recvCh <- pkt
+	}()
+	got, err := pc.nextDatagram()
+	if err != nil || string(got.payload) != "ok" {
+		t.Fatalf("nextDatagram blocked = (%q, %v), want (\"ok\", nil)", got.payload, err)
+	}
+}

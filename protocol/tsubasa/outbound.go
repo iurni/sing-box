@@ -17,6 +17,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/third_party/tsubasa/memory"
 	"github.com/sagernet/sing-box/third_party/tsubasa/relay"
 	"github.com/sagernet/sing/common/bufio/deadline"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -202,7 +203,13 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	if err != nil {
 		return nil, err
 	}
+	serverPorts, err := parseServerPorts(options.ServerPorts)
+	if err != nil {
+		return nil, E.Cause(err, "invalid server_ports")
+	}
 	baseCfg.PSK = psk
+	baseCfg.Ports = serverPorts
+	baseCfg.NoRenew = options.NoRenew
 	baseCfg.Calibrate = options.Calibrate
 	baseCfg.Paths = options.Paths
 	baseCfg.Hop = time.Duration(options.Hop)
@@ -228,6 +235,16 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		}
 		hopCfg = baseCfg
 		hopCfg.PSK = hopPSK
+		if len(options.Via.ServerPorts) > 0 {
+			viaPorts, err := parseServerPorts(options.Via.ServerPorts)
+			if err != nil {
+				return nil, E.Cause(err, "invalid via.server_ports")
+			}
+			hopCfg.Ports = viaPorts
+		}
+		if options.Via.NoRenew {
+			hopCfg.NoRenew = true
+		}
 		if v := strings.ToLower(strings.TrimSpace(options.Via.Transport)); v != "" {
 			hopCfg.Transport = v
 		}
@@ -583,11 +600,17 @@ func (o *Outbound) runStart(st *clientStart, startCtx context.Context) {
 	dialWire := o.newDialWire(sessionCtx)
 
 	cfg := o.baseCfg
+	if cfg.StreamRoom == nil && memory.Short() {
+		cfg.StreamRoom = memory.Room
+	}
 	app := newNopPacketIO()
 
 	var client *relay.Client
 	if o.hasVia {
 		hopCfg := o.hopCfg
+		if hopCfg.StreamRoom == nil && memory.Short() {
+			hopCfg.StreamRoom = memory.Room
+		}
 		hopCfg.Also = also
 		hopCfg.DialWire = dialWire
 		client = relay.NewCarriedClientVia(app, viaServers, hopCfg, cfg, o.keepalive)

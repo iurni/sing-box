@@ -60,3 +60,12 @@ func TestFormatInboundListenAddr(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultStreamRoom(t *testing.T) {
+	if got := defaultStreamRoom(false); got != nil {
+		t.Fatal("defaultStreamRoom(false) must return nil")
+	}
+	if got := defaultStreamRoom(true); got == nil {
+		t.Fatal("defaultStreamRoom(true) must return memory.Room")
+	}
+}

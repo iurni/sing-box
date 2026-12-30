@@ -446,6 +446,30 @@ func (c *outboundPacketConn) readFlowLoop(destination M.Socksaddr, entry *udpFlo
 	}
 }
 
+var udpDeadlineTimerPool = sync.Pool{
+	New: func() any {
+		t := time.NewTimer(time.Hour)
+		t.Stop()
+		return t
+	},
+}
+
+func acquireUDPDeadlineTimer(d time.Duration) *time.Timer {
+	t := udpDeadlineTimerPool.Get().(*time.Timer)
+	t.Reset(d)
+	return t
+}
+
+func releaseUDPDeadlineTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	udpDeadlineTimerPool.Put(t)
+}
+
 func (c *outboundPacketConn) nextDatagram() (receivedDatagram, error) {
 	for {
 		if c.closedFlag.Load() {
@@ -485,26 +509,29 @@ func (c *outboundPacketConn) nextDatagram() (receivedDatagram, error) {
 		var timer *time.Timer
 		var timerCh <-chan time.Time
 		if !deadline.IsZero() {
-			timer = time.NewTimer(wait)
+			timer = acquireUDPDeadlineTimer(wait)
 			timerCh = timer.C
 		}
 
 		select {
 		case pkt := <-c.recvCh:
 			if timer != nil {
-				timer.Stop()
+				releaseUDPDeadlineTimer(timer)
 			}
 			return pkt, nil
 		case <-c.closed:
 			if timer != nil {
-				timer.Stop()
+				releaseUDPDeadlineTimer(timer)
 			}
 			return receivedDatagram{}, net.ErrClosed
 		case <-timerCh:
+			if timer != nil {
+				releaseUDPDeadlineTimer(timer)
+			}
 			return receivedDatagram{}, os.ErrDeadlineExceeded
 		case <-wake:
 			if timer != nil {
-				timer.Stop()
+				releaseUDPDeadlineTimer(timer)
 			}
 		}
 	}

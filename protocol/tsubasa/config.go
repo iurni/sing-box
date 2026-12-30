@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/third_party/tsubasa/crypto"
+	"github.com/sagernet/sing-box/third_party/tsubasa/memory"
 	"github.com/sagernet/sing-box/third_party/tsubasa/relay"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -119,6 +120,32 @@ func applyDefaultWindows(connWindow, streamWindow uint64, streamSendBuffer int, 
 	return connWindow, streamWindow, streamSendBuffer
 }
 
+func defaultStreamRoom(short bool) func() (uint64, bool) {
+	if !short {
+		return nil
+	}
+	return memory.Room
+}
+
+func parseServerPorts(ports []uint16) ([]uint16, error) {
+	if len(ports) == 0 {
+		return nil, nil
+	}
+	seen := make(map[uint16]struct{}, len(ports))
+	out := make([]uint16, 0, len(ports))
+	for _, port := range ports {
+		if port == 0 {
+			return nil, E.New("server port must be between 1 and 65535")
+		}
+		if _, dup := seen[port]; dup {
+			continue
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
+	}
+	return out, nil
+}
+
 func buildCommonRelayConfig(p commonConfigParams) (relay.Config, error) {
 	transport := strings.ToLower(strings.TrimSpace(p.transport))
 	if transport == "" {
@@ -185,6 +212,7 @@ func buildCommonRelayConfig(p commonConfigParams) (relay.Config, error) {
 		StreamWindow:     streamWindow,
 		ConnWindow:       connWindow,
 		StreamSendBuffer: streamSendBuffer,
+		StreamRoom:       defaultStreamRoom(memory.Short()),
 		MaxRate:          maxRate,
 		Logger:           newRelayLogger(p.logger),
 	}

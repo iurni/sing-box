@@ -351,27 +351,78 @@ func (c *Client) sendDatagram(token uint32, stream uint64, p []byte) bool {
 }
 
 func (c *Client) sendDatagrams(token uint32, stream uint64, ps [][]byte) bool {
+	if len(ps) == 0 {
+		return true
+	}
 	if len(ps) == 1 {
 		return c.sendDatagram(token, stream, ps[0])
 	}
 	c.lastTX.now()
 	l, tun := c.activeLinkTun()
-	if l == nil {
+	if l == nil || c.cfg().CC || !l.Has(crypto.CapDatagramPacket) {
 		return false
 	}
+	var hdr [5 + binary.MaxVarintLen64]byte
+	hdr[0] = datagramByte
+	binary.BigEndian.PutUint32(hdr[1:5], token)
+	dgHdr := binary.AppendUvarint(hdr[:5], stream)
+
+	b := sealingFor(len(ps))
+	defer b.done()
+	ws := b.ws[:0]
+	slot := 0
+	var runPath byte
+	flush := func() {
+		if len(ws) > 0 {
+			_ = writeRun(tun, ws)
+			ws = ws[:0]
+		}
+	}
 	for _, p := range ps {
-		wires, ok := c.cfg().datagramOf(l, token, stream, p)
-		if !ok {
-			return false
+		if tooLong(l, p) {
+			c.up.Add(uint64(len(p)))
+			c.inPackets.Add(uint64(len(p)))
+			continue
+		}
+		if slot == len(b.room) {
+			flush()
+			slot = 0
+		}
+		wire, extra, err := l.AppendData(b.beat(slot), dgHdr, p)
+		if err != nil {
+			if err == link.ErrNotReady {
+				flush()
+				return false
+			}
+			continue
 		}
 		c.up.Add(uint64(len(p)))
 		c.inPackets.Add(uint64(len(p)))
-		for _, w := range wires {
-			if _, err := tun.Write(w); err != nil {
-				break
+		if wire != nil {
+			var pathByte byte
+			if body := wire[wrapRoom:]; len(body) >= 12 && body[0]|body[1]|body[2]|body[3] != 0 {
+				pathByte = body[4] & 0x7f
+			}
+			if len(ws) > 0 && pathByte != runPath {
+				flush()
+			}
+			if len(ws) == 0 {
+				runPath = pathByte
+			}
+			ws = append(ws, wire)
+			slot++
+		}
+		if len(extra) > 0 {
+			flush()
+			slot = 0
+			for _, w := range extra {
+				if _, err := tun.Write(w); err != nil {
+					break
+				}
 			}
 		}
 	}
+	flush()
 	return true
 }
 

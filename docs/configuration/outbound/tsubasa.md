@@ -14,14 +14,19 @@ icon: material/new-box
   "servers": [
     "backup.example.com:15300"
   ],
+  "server_ports": [
+    443,
+    8443
+  ],
   "password": "your-secret-password",
   "network": "tcp",
   "transport": "udp",
   "obfs": false,
   "obfs_prefix": "none",
   "look": "quic",
-  "look_name": "www.example.com",
+  "look_name": "www.example.com,cdn.example.com",
   "two_keys": false,
+  "no_renew": false,
   "also": [
     "[2001:db8::1]"
   ],
@@ -30,12 +35,17 @@ icon: material/new-box
     "servers": [
       "relay.example.com:15300"
     ],
+    "server_ports": [
+      443,
+      8443
+    ],
     "transport": "udp",
     "obfs": true,
     "obfs_prefix": "none",
     "look": "",
     "look_name": "",
-    "two_keys": false
+    "two_keys": false,
+    "no_renew": false
   },
   "paths": 2,
   "mtu": 1452,
@@ -75,6 +85,10 @@ icon: material/new-box
 
 Primary server host and port; additional failover servers can be listed in `servers` (`host:port`). Domain names are resolved via sing-box's DNS router (`domain_resolver` or default resolver). May be omitted when `via.servers` is specified.
 
+#### server_ports
+
+Optional list of server UDP ports (e.g. `[443, 8443]`). When set, UDP flows connect only to these ports and no others (fake-TCP still uses the configured endpoint port). Duplicate ports are deduplicated and port `0` is rejected.
+
 #### password
 
 ==Required==
@@ -96,9 +110,9 @@ Underlying transport mode: `udp` (default), `faketcp`, or `auto`.
 
 Enable PSK wire obfuscation (`obfs: true`). `obfs_prefix` accepts `none` or `tls`; mutually exclusive with `look`.
 
-#### look / look_name / two_keys
+#### look / look_name / two_keys / no_renew
 
-Browser handshake disguise: `look` accepts `quic` (HTTP/3 handshake and short headers over UDP) or `tls` (`faketcp` only); `look_name` sets the spoofed SNI (optional — when omitted, tsubasa automatically selects from its built-in site pool and rotates away from blocked SNIs); `two_keys` enables dual-key browser ClientHello. Mutually exclusive with `obfs`.
+Browser handshake disguise: `look` accepts `quic` (HTTP/3 handshake and short headers over UDP) or `tls` (`faketcp` only); `look_name` sets the spoofed SNI and accepts multiple comma-separated domains (e.g., `"a.example.com,b.example.com"`; optional — when omitted, tsubasa automatically selects from its built-in site pool and rotates away from blocked SNIs); `two_keys` enables dual-key browser ClientHello; `no_renew` disables automatic flow renewal when a flow is cut short (opens a fresh session instead). `look` is mutually exclusive with `obfs`.
 
 #### also
 
@@ -110,8 +124,9 @@ Forward the end-to-end session through a `tsubasa-middle` relay chain. To chain 
 
 - `password`: Relay hop pre-shared password (required).
 - `servers`: Relay server endpoints (`host:port`); falls back to main `server`/`servers` if empty. When `via.servers` is set, top-level `server`/`server_port`/`servers` may be omitted and are not resolved.
+- `server_ports`: Optional relay hop UDP port restriction list (overrides top-level `server_ports` when non-empty).
 - `transport`: Relay underlying transport (`udp` / `faketcp` / `auto`); must be `udp` when `detour` is used.
-- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys`: Relay hop obfuscation/disguise options (`via.look_name` is optional when `via.look` is set, and `via.look` is mutually exclusive with `via.obfs`).
+- `obfs` / `obfs_prefix` / `look` / `look_name` / `two_keys` / `no_renew`: Relay hop obfuscation/disguise options (`via.look_name` is optional when `via.look` is set and supports comma-separated domains; `via.look` is mutually exclusive with `via.obfs`).
 
 #### paths
 
@@ -133,7 +148,7 @@ Forward Error Correction settings, enabled by default (`enabled: true`, `harq: t
 
 #### stream_window / conn_window / stream_send_buffer
 
-Optional flow-control window and send-buffer byte limits (`0` uses default; Android/iOS automatically tighten defaults to `conn_window=4 MiB`, `stream_window=2 MiB`, `stream_send_buffer=2 MiB` to stay within VPN memory limits).
+Optional flow-control window and send-buffer byte limits (`0` uses default; Android/iOS automatically tighten defaults to `conn_window=4 MiB`, `stream_window=2 MiB`, `stream_send_buffer=2 MiB` to stay within VPN memory limits). In memory-constrained mobile environments (`memory.Short()` / Go memory limit < 128 MiB), `StreamRoom` anti-OOM backpressure and zero-copy gap handoff are also enabled automatically.
 
 #### reorder / reorder_hold / reorder_depth
 
@@ -152,4 +167,4 @@ This outbound uses `tsubasa` stream mode (TCP `OpenStream` + UDP `OpenUDP`) and 
 
 ## Source attribution
 
-Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.70`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.
+Based on [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.91`), licensed under the PolyForm Noncommercial License 1.0.0. See `third_party/tsubasa/LICENSE` and `third_party/tsubasa/NOTICE`.

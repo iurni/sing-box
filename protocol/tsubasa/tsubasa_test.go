@@ -1736,3 +1736,75 @@ func itoa(n int) string {
 	}
 	return string(digits[i:])
 }
+
+func TestTsubasaUDPSendDatagramsBurst(t *testing.T) {
+	udpEchoAddr, stopUDP := startUDPEcho(t, "")
+	defer stopUDP()
+
+	ctx := testBoxContext()
+	logger := log.NewNOPFactory().NewLogger("tsubasa-udp-burst")
+	router := &testRouter{}
+	listenIP := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+
+	inRaw, err := tsubasa.NewInbound(ctx, router, logger, "in", option.TsubasaInboundOptions{
+		ListenOptions: option.ListenOptions{Listen: &listenIP, ListenPort: 0},
+		Password:      "udp-burst-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewInbound: %v", err)
+	}
+	in := inRaw.(*tsubasa.Inbound)
+	inScope := adapter.NewScope(ctx, logger)
+	if err := in.Start(adapter.StartStateStart, inScope); err != nil {
+		t.Fatalf("inbound Start: %v", err)
+	}
+	defer inScope.Close()
+	udpAddr := in.LocalAddr().(*net.UDPAddr)
+
+	outRaw, err := tsubasa.NewOutbound(ctx, nil, logger, "out", option.TsubasaOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(udpAddr.Port)},
+		Password:      "udp-burst-secret",
+		Obfs:          true,
+		Paths:         2,
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := outRaw.(*tsubasa.Outbound)
+	outScope := adapter.NewScope(ctx, logger)
+	if err := out.Start(adapter.StartStateStart, outScope); err != nil {
+		t.Fatalf("outbound Start: %v", err)
+	}
+	defer outScope.Close()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := out.DialContext(dialCtx, N.NetworkUDP, udpEchoAddr)
+	if err != nil {
+		t.Fatalf("DialContext UDP: %v", err)
+	}
+	defer conn.Close()
+
+	const total = 80
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range total {
+		msg := []byte("pkt-" + itoa(i))
+		if _, err := conn.Write(msg); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+	seen := 0
+	var rbuf [128]byte
+	for seen < total {
+		n, err := conn.Read(rbuf[:])
+		if err != nil {
+			t.Fatalf("Read after %d/%d packets: %v", seen, total, err)
+		}
+		if !bytes.HasPrefix(rbuf[:n], []byte("pkt-")) {
+			t.Fatalf("unexpected echo payload: %q", rbuf[:n])
+		}
+		seen++
+	}
+}

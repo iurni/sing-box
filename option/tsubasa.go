@@ -12,20 +12,23 @@ type TsubasaFECOptions struct {
 }
 
 type TsubasaViaOptions struct {
-	Password   string                     `json:"password,omitempty"`
-	Servers    badoption.Listable[string] `json:"servers,omitempty"`
-	Transport  string                     `json:"transport,omitempty" enum:"udp,faketcp,auto"`
-	Obfs       bool                       `json:"obfs,omitempty"`
-	ObfsPrefix string                     `json:"obfs_prefix,omitempty" enum:"none,tls"`
-	Look       string                     `json:"look,omitempty" enum:"quic,tls"`
-	LookName   string                     `json:"look_name,omitempty"`
-	TwoKeys    bool                       `json:"two_keys,omitempty"`
+	Password    string                     `json:"password,omitempty"`
+	Servers     badoption.Listable[string] `json:"servers,omitempty"`
+	ServerPorts badoption.Listable[uint16] `json:"server_ports,omitempty"`
+	Transport   string                     `json:"transport,omitempty" enum:"udp,faketcp,auto"`
+	Obfs        bool                       `json:"obfs,omitempty"`
+	ObfsPrefix  string                     `json:"obfs_prefix,omitempty" enum:"none,tls"`
+	Look        string                     `json:"look,omitempty" enum:"quic,tls"`
+	LookName    string                     `json:"look_name,omitempty"`
+	TwoKeys     bool                       `json:"two_keys,omitempty"`
+	NoRenew     bool                       `json:"no_renew,omitempty"`
 }
 
 type TsubasaOutboundOptions struct {
 	DialerOptions
 	ServerOptions
 	Servers          badoption.Listable[string] `json:"servers,omitempty"`
+	ServerPorts      badoption.Listable[uint16] `json:"server_ports,omitempty"`
 	Password         string                     `json:"password,omitempty"`
 	Network          NetworkList                `json:"network,omitempty"`
 	Transport        string                     `json:"transport,omitempty" enum:"udp,faketcp,auto"`
@@ -34,6 +37,7 @@ type TsubasaOutboundOptions struct {
 	Look             string                     `json:"look,omitempty" enum:"quic,tls"`
 	LookName         string                     `json:"look_name,omitempty"`
 	TwoKeys          bool                       `json:"two_keys,omitempty"`
+	NoRenew          bool                       `json:"no_renew,omitempty"`
 	Also             badoption.Listable[string] `json:"also,omitempty"`
 	Via              *TsubasaViaOptions         `json:"via,omitempty"`
 	Paths            int                        `json:"paths,omitempty"`
