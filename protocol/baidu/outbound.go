@@ -132,7 +132,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart || h.fallbackTag == "" {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	if err := dialer.InitializeDetour(h.dialer); err != nil {
+		return err
+	}
+	if h.fallbackTag == "" {
 		return nil
 	}
 	if h.manager == nil {

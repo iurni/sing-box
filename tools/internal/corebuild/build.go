@@ -237,17 +237,15 @@ func Run(cwd string) error {
 		return err
 	}
 	if _, err := executil.Run(cwd, "go", []string{
-		"test", "-race", "-count=1", "-timeout=5m", "-tags", tags, "-ldflags", sharedFlags, "./protocol/baidu",
-	}, goHost, true); err != nil {
-		return err
-	}
-	if _, err := executil.Run(cwd, "go", []string{
-		"test", "-race", "-count=1", "-timeout=5m", "-tags", tags, "-ldflags", sharedFlags, "./protocol/mieru",
-	}, goHost, true); err != nil {
-		return err
-	}
-	if _, err := executil.Run(cwd, "go", []string{
-		"test", "-race", "-count=1", "-timeout=5m", "-tags", tags, "-ldflags", sharedFlags, "./protocol/tsubasa",
+		"test", "-race", "-count=1", "-timeout=10m", "-tags", tags, "-ldflags", sharedFlags,
+		"./protocol/baidu",
+		"./protocol/mieru",
+		"./protocol/tsubasa",
+		"./protocol/group",
+		"./common/winsock",
+		"./third_party/tsubasa/...",
+		"./experimental/libbox",
+		"./experimental/boxdd",
 	}, goHost, true); err != nil {
 		return err
 	}

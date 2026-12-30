@@ -787,3 +787,66 @@ func TestConnectFailureCooldownAndInterfaceUpdated(t *testing.T) {
 		t.Fatal("InterfaceUpdated did not clear remembered fallback hosts")
 	}
 }
+
+type fakeEmptyDirectOutbound struct {
+	*fakeOutbound
+	empty bool
+}
+
+func (f *fakeEmptyDirectOutbound) IsEmpty() bool {
+	return f.empty
+}
+
+func TestStartInitializesDetour(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		detour    adapter.Outbound
+		wantError string
+	}{
+		{
+			name:      "missing-detour",
+			detour:    nil,
+			wantError: "outbound detour not found",
+		},
+		{
+			name: "empty-direct",
+			detour: &fakeEmptyDirectOutbound{
+				fakeOutbound: &fakeOutbound{Adapter: outbound.NewAdapter(C.TypeDirect, "detour", []string{N.NetworkTCP}, nil)},
+				empty:        true,
+			},
+			wantError: "detour to an empty direct outbound makes no sense",
+		},
+		{
+			name:      "valid-detour",
+			detour:    &fakeOutbound{Adapter: outbound.NewAdapter("test", "detour", []string{N.NetworkTCP}, nil)},
+			wantError: "",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager := &fakeManager{entries: map[string]adapter.Outbound{}}
+			if test.detour != nil {
+				manager.entries["detour"] = test.detour
+			}
+			ctx := service.ContextWith[adapter.OutboundManager](context.Background(), manager)
+			value, err := NewOutbound(ctx, nil, log.NewNOPFactory().Logger(), "test", option.BaiduOutboundOptions{
+				DialerOptions: option.DialerOptions{Detour: "detour"},
+				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+				Secret:        testSecret,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := value.(*Outbound)
+			err = client.Start(adapter.StartStateStart, nil)
+			if test.wantError == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("Start() err = %v, want substring %q", err, test.wantError)
+			}
+		})
+	}
+}
