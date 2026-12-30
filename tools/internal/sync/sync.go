@@ -406,10 +406,11 @@ func fetchReleaseTagMetadata(cwd, tag string) (ReleaseMeta, error) {
 
 // PrepareOptions configures Prepare.
 type PrepareOptions struct {
-	Cwd      string
-	Tag      string
-	Upstream string
-	DryRun   bool
+	Cwd                   string
+	Tag                   string
+	Upstream              string
+	DryRun                bool
+	RejectWorkflowChanges bool
 }
 
 // PrepareResult summarizes Prepare's outcome.
@@ -524,6 +525,18 @@ func Prepare(opts PrepareOptions) (PrepareResult, error) {
 	expectedTree, err := expectedStableMerge(cwd, base, previousCommit, releaseCommit)
 	if err != nil {
 		return PrepareResult{}, err
+	}
+	if opts.RejectWorkflowChanges {
+		paths, err := touchedWorkflowPaths(cwd, base, releaseCommit, expectedTree)
+		if err != nil {
+			return PrepareResult{}, err
+		}
+		if len(paths) > 0 {
+			return PrepareResult{}, fmt.Errorf(
+				"Upstream release %s modifies GitHub workflow files (%s), which the default GITHUB_TOKEN cannot push; merge manually or configure BAIDU_SYNC_TOKEN with contents and workflows write permissions.",
+				tag, strings.Join(paths, ", "),
+			)
+		}
 	}
 	if opts.DryRun {
 		if err := executil.WriteGitHubOutput(map[string]any{
@@ -701,6 +714,43 @@ func Publish(opts PublishOptions) error {
 	return executil.WriteGitHubOutput(map[string]any{"published": true, "tag": state.Tag, "commit": commit}, true)
 }
 
+func touchedWorkflowPaths(cwd, base, releaseCommit, expectedTree string) ([]string, error) {
+	seen := make(map[string]struct{})
+	addNulList := func(raw []byte) {
+		for _, item := range strings.Split(string(raw), "\x00") {
+			item = strings.Trim(item, "\r\n")
+			if item != "" {
+				seen[item] = struct{}{}
+			}
+		}
+	}
+	logRaw, err := executil.RunBytes(cwd, "git", []string{
+		"log", "-z", "--format=", "--name-only", "--no-renames",
+		base + ".." + releaseCommit, "--", ".github/workflows",
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	addNulList(logRaw)
+	diffRaw, err := executil.RunBytes(cwd, "git", []string{
+		"diff", "-z", "--name-only", "--no-renames",
+		base, expectedTree, "--", ".github/workflows",
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	addNulList(diffRaw)
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(seen))
+	for p := range seen {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
 // RunCLI executes the `sync` subcommand for upstream stable tracking and baseline checks.
 func RunCLI(args []string) error {
 	for _, a := range args {
@@ -740,6 +790,8 @@ func RunCLI(args []string) error {
 			opts.DryRun = true
 		case "--prepare":
 			continue
+		case "--reject-workflow-changes":
+			opts.RejectWorkflowChanges = true
 		case "--tag":
 			if i+1 >= len(args) {
 				return errors.New("Missing value for --tag")

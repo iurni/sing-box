@@ -579,3 +579,71 @@ func TestFetchReleaseMetadataRetriesAndStops(t *testing.T) {
 		t.Fatalf("bounded retries = (calls=%d, waits=%v)", calls, waits)
 	}
 }
+
+func TestRejectWorkflowChangesStopsPrepareEarly(t *testing.T) {
+	t.Run("modified_workflow", func(t *testing.T) {
+		f := newFixture(t)
+		writeFileMust(t, f.upstream, ".github/workflows/build.yml", "name: build\n")
+		gitMust(t, f.upstream, "add", ".")
+		gitMust(t, f.upstream, "commit", "-m", "Modify upstream workflow")
+		gitMust(t, f.upstream, "tag", "v1.0.1")
+
+		for _, dryRun := range []bool{false, true} {
+			_, err := Prepare(PrepareOptions{
+				Cwd:                   f.custom,
+				Upstream:              f.upstream,
+				Tag:                   "v1.0.1",
+				DryRun:                dryRun,
+				RejectWorkflowChanges: true,
+			})
+			assertErrContains(t, err, ".github/workflows/build.yml")
+			assertErrContains(t, err, "BAIDU_SYNC_TOKEN")
+			if got := gitMust(t, f.custom, "branch", "--show-current"); got != "custom" {
+				t.Fatalf("dryRun=%v branch = %q, want custom", dryRun, got)
+			}
+			if got := gitMust(t, f.custom, "rev-parse", "HEAD"); got != f.base {
+				t.Fatalf("dryRun=%v HEAD changed", dryRun)
+			}
+			if got := gitMust(t, f.custom, "status", "--porcelain"); got != "" {
+				t.Fatalf("dryRun=%v dirty status: %q", dryRun, got)
+			}
+			if got := gitMust(t, f.custom, "branch", "--list", "custom-sync/*"); got != "" {
+				t.Fatalf("dryRun=%v candidate branch created: %q", dryRun, got)
+			}
+		}
+
+		res, err := Prepare(PrepareOptions{
+			Cwd:                   f.custom,
+			Upstream:              f.upstream,
+			Tag:                   "v1.0.1",
+			RejectWorkflowChanges: false,
+		})
+		if err != nil || !res.Changed {
+			t.Fatalf("Prepare without RejectWorkflowChanges = (%+v, %v), want changed=true", res, err)
+		}
+	})
+
+	t.Run("reverted_workflow_commit_still_caught", func(t *testing.T) {
+		f := newFixture(t)
+		writeFileMust(t, f.upstream, ".github/workflows/build.yml", "name: temp\n")
+		gitMust(t, f.upstream, "add", ".")
+		gitMust(t, f.upstream, "commit", "-m", "Add workflow temporarily")
+		gitMust(t, f.upstream, "rm", ".github/workflows/build.yml")
+		gitMust(t, f.upstream, "commit", "-m", "Revert temporary workflow")
+		gitMust(t, f.upstream, "tag", "v1.0.1")
+
+		_, err := Prepare(PrepareOptions{
+			Cwd:                   f.custom,
+			Upstream:              f.upstream,
+			Tag:                   "v1.0.1",
+			RejectWorkflowChanges: true,
+		})
+		assertErrContains(t, err, ".github/workflows/build.yml")
+		if got := gitMust(t, f.custom, "branch", "--show-current"); got != "custom" {
+			t.Fatalf("branch = %q, want custom", got)
+		}
+		if got := gitMust(t, f.custom, "rev-parse", "HEAD"); got != f.base {
+			t.Fatalf("HEAD changed")
+		}
+	})
+}

@@ -45,10 +45,15 @@ jobs:
         if: inputs.sync
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_WORKFLOW_PUSH_TOKEN: ${{ secrets.BAIDU_SYNC_TOKEN != '' }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          go -C tools run ./cmd/baiductl sync --prepare
+          args=(sync --prepare)
+          if [ "$HAS_WORKFLOW_PUSH_TOKEN" != "true" ]; then
+            args+=(--reject-workflow-changes)
+          fi
+          go -C tools run ./cmd/baiductl "${args[@]}"
       - name: Decide whether all builders are needed
         id: decision
         env:
@@ -317,6 +322,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          token: ${{ inputs.sync && secrets.BAIDU_SYNC_TOKEN || github.token }}
           # Only this trusted job gets Git credentials for the final normal push.
           persist-credentials: true
       - name: Use Go for pipeline helpers
