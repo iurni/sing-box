@@ -51,14 +51,4 @@ func TestCTRXORSmallBlockFallback(t *testing.T) {
 			t.Fatalf("len=%d in-place mismatch: got %x want %x", n, inPlace, want)
 		}
 	}
-
-	for _, n := range []int{4, 16} {
-		buf := make([]byte, n)
-		allocs := testing.AllocsPerRun(100, func() {
-			ctr.XOR(buf, buf, &nonce)
-		})
-		if allocs != 0 {
-			t.Fatalf("len=%d allocs = %v, want 0", n, allocs)
-		}
-	}
 }

@@ -982,14 +982,9 @@ func TestOutboundPacketConnDeadlineTimerReuse(t *testing.T) {
 	for len(pc.recvCh) > 0 {
 		<-pc.recvCh
 	}
+	// Strict 0-alloc sync.Pool assertion lives in tsubasa_alloc_test.go (!race),
+	// because Go's race detector intentionally drops sync.Pool entries at random.
 	releaseUDPDeadlineTimer(acquireUDPDeadlineTimer(time.Second))
-	allocs := testing.AllocsPerRun(50, func() {
-		tm := acquireUDPDeadlineTimer(time.Second)
-		releaseUDPDeadlineTimer(tm)
-	})
-	if allocs != 0 {
-		t.Fatalf("deadline timer pool allocs = %v, want 0", allocs)
-	}
 
 	// Ensure a packet arriving while blocked returns cleanly with pooled timer.
 	go func() {
